@@ -122,6 +122,10 @@ func TestServiceOptions_Validate(t *testing.T) {
 	assertNotValid(ServiceOptions{Hosts: []string{"example.com", "www.example.com"}, CanonicalHost: "api.example.com"}, "canonical-host 'api.example.com' must be present in the hosts list: [example.com www.example.com]")
 	assertValid(ServiceOptions{Hosts: []string{"example.com", "www.example.com"}, CanonicalHost: "www.example.com"})
 
+	assertValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSPolicy: TLSPolicyTLS12})
+	assertValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSPolicy: TLSPolicyTLS13})
+	assertNotValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSPolicy: "tls11"}, "unknown TLS policy 'tls11'")
+
 	assertValid(ServiceOptions{TLSEnabled: true, TLSOnDemandURL: "/allow-host"})
 	assertValid(ServiceOptions{TLSEnabled: true, TLSOnDemandURL: "https://example.com/allow-host"})
 	assertNotValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSOnDemandURL: "/allow-host"}, "cannot set hosts when using a TLS on-demand URL")

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -106,6 +107,7 @@ type ServiceOptions struct {
 	TLSPrivateKeyPath           string        `json:"tls_private_key_path"`
 	TLSOnDemandURL              string        `json:"tls_on_demand_url"`
 	TLSRedirect                 bool          `json:"tls_redirect"`
+	TLSPolicy                   TLSPolicy     `json:"tls_policy"`
 	CanonicalHost               string        `json:"canonical_host"`
 	ACMEDirectory               string        `json:"acme_directory"`
 	ACMECachePath               string        `json:"acme_cache_path"`
@@ -124,10 +126,15 @@ func (so *ServiceOptions) ShouldExcludeMetrics(r *http.Request) bool {
 func (so *ServiceOptions) Normalize() {
 	so.Hosts = NormalizeHosts(so.Hosts)
 	so.PathPrefixes = NormalizePathPrefixes(so.PathPrefixes)
+	so.TLSPolicy = cmp.Or(so.TLSPolicy, DefaultTLSPolicy)
 }
 
 func (so ServiceOptions) Validate() error {
 	so.Normalize()
+
+	if _, err := ParseTLSPolicy(string(so.TLSPolicy)); err != nil {
+		return fmt.Errorf("%w: %w", ErrServiceOptionsInvalid, err)
+	}
 
 	if so.TLSOnDemandURL != "" && !so.TLSEnabled {
 		return fmt.Errorf("%w: TLS must be enabled to use a TLS on-demand URL", ErrServiceOptionsInvalid)

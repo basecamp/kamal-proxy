@@ -161,7 +161,7 @@ func (s *Server) startHTTPServers() error {
 
 			handler.ServeHTTP(w, r)
 		}),
-		TLSConfig:         httpsTLSConfig(s.router.GetCertificate),
+		TLSConfig:         httpsTLSConfig(s.router.GetCertificate, s.router.TLSPolicyForClient),
 		ReadHeaderTimeout: s.config.ReadHeaderTimeout,
 		IdleTimeout:       s.config.IdleTimeout,
 	}
@@ -246,13 +246,29 @@ func (s *Server) stopHTTPServer(ctx context.Context, server shutdownable) {
 	}
 }
 
-func httpsTLSConfig(getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
-	return &tls.Config{
+func httpsTLSConfig(
+	getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error),
+	policyForClient func(*tls.ClientHelloInfo) TLSPolicy,
+) *tls.Config {
+	config := &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		CipherSuites:   aeadCipherSuites,
 		NextProtos:     []string{"h2", "http/1.1", acme.ALPNProto},
 		GetCertificate: getCertificate,
 	}
+
+	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		minVersion := policyForClient(hello).MinVersion()
+		if minVersion <= config.MinVersion {
+			return nil, nil
+		}
+
+		strictConfig := config.Clone()
+		strictConfig.MinVersion = minVersion
+		return strictConfig, nil
+	}
+
+	return config
 }
 
 var aeadCipherSuites = []uint16{

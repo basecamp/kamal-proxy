@@ -38,6 +38,7 @@ func newDeployCommand() *deployCommand {
 	deployCommand.cmd.Flags().StringVar(&deployCommand.args.ServiceOptions.TLSCertificatePath, "tls-certificate-path", "", "Configure custom TLS certificate path (PEM format)")
 	deployCommand.cmd.Flags().StringVar(&deployCommand.args.ServiceOptions.TLSPrivateKeyPath, "tls-private-key-path", "", "Configure custom TLS private key path (PEM format)")
 	deployCommand.cmd.Flags().StringVar(&deployCommand.args.ServiceOptions.ACMECachePath, "tls-acme-cache-path", globalConfig.CertificatePath(), "Location to store ACME assets")
+	deployCommand.cmd.Flags().StringVar((*string)(&deployCommand.args.ServiceOptions.TLSPolicy), "tls-policy", string(server.DefaultTLSPolicy), "Minimum TLS version to accept: tls12 or tls13 (requires --tls)")
 	deployCommand.cmd.Flags().BoolVar(&deployCommand.args.ServiceOptions.TLSRedirect, "tls-redirect", true, "Redirect HTTP traffic to HTTPS")
 	deployCommand.cmd.Flags().StringVar(&deployCommand.args.ServiceOptions.CanonicalHost, "canonical-host", "", "Redirect all requests to this host (e.g., force root or www)")
 
@@ -94,6 +95,10 @@ func (c *deployCommand) preRun(cmd *cobra.Command, args []string) error {
 
 	if cmd.Flags().Changed("max-response-body") && !cmd.Flags().Changed("buffer-responses") {
 		return fmt.Errorf("max-response-body can only be set when response buffering is enabled")
+	}
+
+	if cmd.Flags().Changed("tls-policy") && !c.args.ServiceOptions.TLSEnabled {
+		return fmt.Errorf("tls-policy can only be set when TLS is enabled")
 	}
 
 	if !cmd.Flags().Changed("forward-headers") {

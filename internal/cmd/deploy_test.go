@@ -135,3 +135,48 @@ func TestDeployCommand_CanonicalHostValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestDeployCommand_TLSPolicy(t *testing.T) {
+	preRun := func(t *testing.T, flags ...string) (*deployCommand, error) {
+		t.Helper()
+
+		cmd := newDeployCommand()
+		require.NoError(t, cmd.cmd.ParseFlags(append([]string{"--target", "web:3000", "--host", "example.com"}, flags...)))
+
+		return cmd, cmd.preRun(cmd.cmd, []string{"test-service"})
+	}
+
+	t.Run("uses the default policy when not specified", func(t *testing.T) {
+		cmd, err := preRun(t)
+		require.NoError(t, err)
+		assert.Equal(t, server.DefaultTLSPolicy, cmd.args.ServiceOptions.TLSPolicy)
+
+		cmd, err = preRun(t, "--tls")
+		require.NoError(t, err)
+		assert.Equal(t, server.DefaultTLSPolicy, cmd.args.ServiceOptions.TLSPolicy)
+	})
+
+	t.Run("accepts a policy when TLS is enabled", func(t *testing.T) {
+		cmd, err := preRun(t, "--tls", "--tls-policy", "tls12")
+		require.NoError(t, err)
+		assert.Equal(t, server.TLSPolicyTLS12, cmd.args.ServiceOptions.TLSPolicy)
+
+		cmd, err = preRun(t, "--tls", "--tls-policy", "tls13")
+		require.NoError(t, err)
+		assert.Equal(t, server.TLSPolicyTLS13, cmd.args.ServiceOptions.TLSPolicy)
+	})
+
+	t.Run("rejects a policy when TLS is not enabled", func(t *testing.T) {
+		_, err := preRun(t, "--tls-policy", "tls12")
+		require.ErrorContains(t, err, "tls-policy can only be set when TLS is enabled")
+
+		_, err = preRun(t, "--tls-policy", "tls13")
+		require.ErrorContains(t, err, "tls-policy can only be set when TLS is enabled")
+	})
+
+	t.Run("rejects an unknown policy", func(t *testing.T) {
+		_, err := preRun(t, "--tls", "--tls-policy", "tls11")
+		require.ErrorContains(t, err, "unknown TLS policy 'tls11'")
+		require.ErrorIs(t, err, server.ErrServiceOptionsInvalid)
+	})
+}
