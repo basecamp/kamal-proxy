@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/cryptobyte"
 )
 
 func TestServer_Deploying(t *testing.T) {
@@ -246,7 +247,7 @@ func testRequestUsingTransport(server *Server, transport http.RoundTripper) (*ht
 }
 
 func TestHTTPSTLSConfig_AEADOnly(t *testing.T) {
-	config := httpsTLSConfig(nil)
+	config := httpsTLSConfig(nil, nil)
 
 	assert.Equal(t, uint16(tls.VersionTLS12), config.MinVersion)
 	assert.NotEmpty(t, config.CipherSuites)
@@ -299,4 +300,253 @@ func TestServer_HTTPSRejectsCBCCipherSuites(t *testing.T) {
 		})
 		require.NoError(t, err)
 	})
+}
+
+func TestServer_TLSPolicy(t *testing.T) {
+	server := testServer(t, false)
+	certPath, keyPath := prepareTestCertificateFiles(t)
+
+	deploy := func(name, host string, configure func(*ServiceOptions)) {
+		target := testTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(name))
+		})
+		serviceOptions := defaultServiceOptions
+		serviceOptions.Hosts = []string{host}
+		configure(&serviceOptions)
+
+		testDeployTargetAs(t, name, target, server, serviceOptions)
+	}
+
+	withPolicy := func(policy TLSPolicy) func(*ServiceOptions) {
+		return func(serviceOptions *ServiceOptions) {
+			serviceOptions.TLSEnabled = true
+			serviceOptions.TLSCertificatePath = certPath
+			serviceOptions.TLSPrivateKeyPath = keyPath
+			serviceOptions.TLSPolicy = policy
+		}
+	}
+
+	withPathPrefix := func(pathPrefix string) func(*ServiceOptions) {
+		return func(serviceOptions *ServiceOptions) {
+			serviceOptions.PathPrefixes = []string{pathPrefix}
+		}
+	}
+
+	deploy("unspecified", "unspecified.example.com", withPolicy(""))
+	deploy("tls12", "tls12.example.com", withPolicy(TLSPolicyTLS12))
+	deploy("tls13", "tls13.example.com", withPolicy(TLSPolicyTLS13))
+	deploy("tls13-api", "tls13.example.com", withPathPrefix("/api"))
+
+	get := func(serverName, host, path string, maxVersion uint16) (*http.Response, error) {
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         serverName,
+				MaxVersion:         maxVersion,
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d%s", server.HttpsPort(), path), nil)
+		require.NoError(t, err)
+		req.Host = host
+
+		return (&http.Client{Transport: transport}).Do(req)
+	}
+
+	t.Run("accepts TLS 1.2 when no policy is specified", func(t *testing.T) {
+		resp, err := get("unspecified.example.com", "unspecified.example.com", "/", tls.VersionTLS12)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, uint16(tls.VersionTLS12), resp.TLS.Version)
+	})
+
+	t.Run("accepts TLS 1.2 with the tls12 policy", func(t *testing.T) {
+		resp, err := get("tls12.example.com", "tls12.example.com", "/", tls.VersionTLS12)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, uint16(tls.VersionTLS12), resp.TLS.Version)
+	})
+
+	t.Run("prefers TLS 1.3 with the tls12 policy", func(t *testing.T) {
+		resp, err := get("tls12.example.com", "tls12.example.com", "/", 0)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+	})
+
+	t.Run("refuses the TLS 1.2 handshake with the tls13 policy", func(t *testing.T) {
+		_, err := get("tls13.example.com", "tls13.example.com", "/", tls.VersionTLS12)
+		require.ErrorContains(t, err, "remote error: tls")
+	})
+
+	t.Run("accepts TLS 1.3 with the tls13 policy", func(t *testing.T) {
+		resp, err := get("tls13.example.com", "tls13.example.com", "/", 0)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+	})
+
+	t.Run("accepts TLS 1.3 for a path on a tls13 host", func(t *testing.T) {
+		resp, err := get("tls13.example.com", "tls13.example.com", "/api", 0)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, "tls13-api", string(body))
+	})
+
+	t.Run("refuses the TLS 1.2 handshake for a path on a tls13 host", func(t *testing.T) {
+		_, err := get("tls13.example.com", "tls13.example.com", "/api", tls.VersionTLS12)
+		require.ErrorContains(t, err, "remote error: tls")
+	})
+
+	t.Run("refuses TLS 1.2 requests that reach a tls13 host through another server name", func(t *testing.T) {
+		resp, err := get("tls12.example.com", "tls13.example.com", "/", tls.VersionTLS12)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusMisdirectedRequest, resp.StatusCode)
+
+		resp, err = get("tls12.example.com", "tls13.example.com", "/api", tls.VersionTLS12)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusMisdirectedRequest, resp.StatusCode)
+	})
+
+	t.Run("accepts TLS 1.3 requests that reach a tls13 host through another server name", func(t *testing.T) {
+		resp, err := get("tls12.example.com", "tls13.example.com", "/", 0)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("refuses a TLS 1.2 handshake from a legacy hello that offers TLS 1.3", func(t *testing.T) {
+		assert.Equal(t, recordTypeAlert, sendLegacyClientHello(t, server.HttpsPort(), "tls13.example.com"))
+	})
+
+	t.Run("accepts a TLS 1.2 handshake from a legacy hello with the tls12 policy", func(t *testing.T) {
+		assert.Equal(t, recordTypeHandshake, sendLegacyClientHello(t, server.HttpsPort(), "tls12.example.com"))
+	})
+}
+
+func TestServer_TLSPolicyWithoutServerNameOrForWildcardHost(t *testing.T) {
+	server := testServer(t, false)
+	certPath, keyPath := prepareTestCertificateFiles(t)
+
+	for _, host := range []string{"tls13.example.com", "*.tls13.example.com"} {
+		target := testTarget(t, func(w http.ResponseWriter, r *http.Request) {})
+		serviceOptions := defaultServiceOptions
+		serviceOptions.Hosts = []string{host}
+		serviceOptions.TLSEnabled = true
+		serviceOptions.TLSCertificatePath = certPath
+		serviceOptions.TLSPrivateKeyPath = keyPath
+		serviceOptions.TLSPolicy = TLSPolicyTLS13
+		testDeployTargetAs(t, host, target, server, serviceOptions)
+	}
+
+	get := func(serverName string, maxVersion uint16) (*http.Response, error) {
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         serverName,
+				MaxVersion:         maxVersion,
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/", server.HttpsPort()), nil)
+		require.NoError(t, err)
+		req.Host = "tls13.example.com"
+
+		return (&http.Client{Transport: transport}).Do(req)
+	}
+
+	t.Run("refuses the TLS 1.2 handshake without a server name", func(t *testing.T) {
+		_, err := get("", tls.VersionTLS12)
+		require.ErrorContains(t, err, "remote error: tls")
+	})
+
+	t.Run("accepts TLS 1.3 without a server name", func(t *testing.T) {
+		resp, err := get("", 0)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("refuses the TLS 1.2 handshake for a wildcard host", func(t *testing.T) {
+		_, err := get("app.tls13.example.com", tls.VersionTLS12)
+		require.ErrorContains(t, err, "remote error: tls")
+	})
+
+	t.Run("accepts TLS 1.3 for a wildcard host", func(t *testing.T) {
+		resp, err := get("app.tls13.example.com", 0)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+}
+
+const (
+	recordTypeAlert     byte = 21
+	recordTypeHandshake byte = 22
+)
+
+func sendLegacyClientHello(t *testing.T, port int, serverName string) byte {
+	t.Helper()
+
+	var hello cryptobyte.Builder
+	hello.AddUint8(1)
+	hello.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
+		b.AddUint16(tls.VersionTLS13)
+		b.AddBytes(make([]byte, 32))
+		b.AddUint8(0)
+		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+			b.AddUint16(tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+			b.AddUint16(tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+		})
+		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddUint8(0) })
+		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+			addExtension := func(id uint16, body func(*cryptobyte.Builder)) {
+				b.AddUint16(id)
+				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { body(b) })
+			}
+
+			addExtension(0, func(b *cryptobyte.Builder) {
+				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+					b.AddUint8(0)
+					b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte(serverName)) })
+				})
+			})
+			addExtension(10, func(b *cryptobyte.Builder) {
+				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+					b.AddUint16(uint16(tls.X25519))
+					b.AddUint16(uint16(tls.CurveP256))
+				})
+			})
+			addExtension(11, func(b *cryptobyte.Builder) {
+				b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddUint8(0) })
+			})
+			addExtension(13, func(b *cryptobyte.Builder) {
+				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+					for _, scheme := range []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256, tls.PSSWithSHA256, tls.PKCS1WithSHA256} {
+						b.AddUint16(uint16(scheme))
+					}
+				})
+			})
+		})
+	})
+
+	var record cryptobyte.Builder
+	record.AddUint8(recordTypeHandshake)
+	record.AddUint16(tls.VersionTLS12)
+	record.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(hello.BytesOrPanic()) })
+
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = conn.Write(record.BytesOrPanic())
+	require.NoError(t, err)
+
+	response := make([]byte, 1)
+	_, err = io.ReadFull(conn, response)
+	require.NoError(t, err)
+
+	return response[0]
 }
