@@ -251,7 +251,6 @@ func TestRouter_CanonicalHostRedirectWithTLS(t *testing.T) {
 
 	// HTTPS request to non-canonical host should redirect to canonical host but remain HTTPS
 	req := httptest.NewRequest(http.MethodGet, "https://www.example.com/", nil)
-	req.TLS = &tls.ConnectionState{}
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusMovedPermanently, w.Result().StatusCode)
@@ -1119,4 +1118,27 @@ func sendRequest(router *Router, req *http.Request) (int, string) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	return w.Result().StatusCode, string(w.Body.String())
+}
+
+func TestRouter_RestoreLastSavedState_TLSPolicy(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	router := NewRouter(statePath)
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"default.example.com"}
+	serviceOptions.TLSEnabled = true
+	require.NoError(t, router.DeployService("default", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	serviceOptions.Hosts = []string{"strict.example.com"}
+	serviceOptions.TLSPolicy = TLSPolicyTLS13
+	require.NoError(t, router.DeployService("strict", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	assert.Equal(t, TLSPolicyTLS12, router.TLSPolicyForClient(&tls.ClientHelloInfo{ServerName: "default.example.com"}))
+	assert.Equal(t, TLSPolicyTLS13, router.TLSPolicyForClient(&tls.ClientHelloInfo{ServerName: "strict.example.com"}))
+	assert.Equal(t, DefaultTLSPolicy, router.TLSPolicyForClient(&tls.ClientHelloInfo{ServerName: "unknown.example.com"}))
 }

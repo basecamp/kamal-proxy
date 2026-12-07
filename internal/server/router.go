@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -135,7 +136,7 @@ func (r *Router) RestoreLastSavedState() error {
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	service, prefix := r.serviceForRequest(req)
+	service, prefix, tlsPolicy := r.serviceForRequest(req)
 	if service == nil {
 		SetErrorResponse(w, req, http.StatusNotFound, nil)
 		return
@@ -144,6 +145,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if service.options.StripPrefix && prefix != rootPath {
 		ctx := context.WithValue(req.Context(), contextKeyRoutingContext, &routingContext{MatchedPrefix: prefix})
 		req = req.WithContext(ctx)
+	}
+
+	if req.TLS != nil && !tlsPolicy.Permits(req.TLS) {
+		SetErrorResponse(w, req, http.StatusMisdirectedRequest, nil)
+		return
 	}
 
 	service.ServeHTTP(w, req)
@@ -347,6 +353,10 @@ func (r *Router) ListActiveServices() ServiceDescriptionMap {
 	return result
 }
 
+func (r *Router) TLSPolicyForClient(hello *tls.ClientHelloInfo) TLSPolicy {
+	return r.tlsPolicyForHost(cmp.Or(hello.ServerName, r.defaultTLSHostname()))
+}
+
 func (r *Router) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if hello.ServerName == "" {
 		hello.ServerName = r.defaultTLSHostname()
@@ -453,11 +463,12 @@ func (r *Router) saveStateSnapshot() error {
 	return nil
 }
 
-func (r *Router) serviceForRequest(req *http.Request) (*Service, string) {
+func (r *Router) serviceForRequest(req *http.Request) (*Service, string, TLSPolicy) {
 	r.serviceLock.RLock()
 	defer r.serviceLock.RUnlock()
 
-	return r.services.ServiceForRequest(req)
+	service, prefix := r.services.ServiceForRequest(req)
+	return service, prefix, r.services.TLSPolicyForHost(requestHost(req))
 }
 
 // certManagerForHost reads the certificate manager under the lock, as it is
@@ -471,6 +482,13 @@ func (r *Router) certManagerForHost(host string) (*Service, CertManager) {
 		return nil, nil
 	}
 	return service, service.certManager
+}
+
+func (r *Router) tlsPolicyForHost(host string) TLSPolicy {
+	r.serviceLock.RLock()
+	defer r.serviceLock.RUnlock()
+
+	return r.services.TLSPolicyForHost(host)
 }
 
 func (r *Router) serviceForName(name string) *Service {

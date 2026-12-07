@@ -222,6 +222,26 @@ your certificate file and the corresponding private key:
     kamal-proxy deploy service1 --target web-1:3000 --host app1.example.com --tls --tls-certificate-path cert.pem --tls-private-key-path key.pem
 
 
+### TLS policy
+
+By default, Kamal Proxy accepts connections that use TLS 1.2 or TLS 1.3, and
+prefers TLS 1.3 when the client supports it. To change this for a service, use
+the `--tls-policy` flag when deploying:
+
+    kamal-proxy deploy service1 --target web-1:3000 --host app1.example.com --tls --tls-policy tls13
+
+The available policies are:
+
+- `tls12` (default): accept TLS 1.2 and later.
+- `tls13`: accept TLS 1.3 only. Clients that do not support TLS 1.3 will not be
+  able to connect.
+
+Each policy name specifies the minimum TLS version that is accepted.
+
+Like the other TLS options, the policy is set on the root path service, and
+applies to all services deployed to other paths on the same host.
+
+
 ## Client timeouts
 
 Kamal Proxy closes connections from clients that stop sending data, so that
