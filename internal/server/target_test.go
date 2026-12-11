@@ -3,6 +3,8 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -676,4 +678,36 @@ func (c *testHealthConsumer) waitUntilHealthy() error {
 	case <-time.After(5 * time.Second):
 		return ErrorTargetFailedToBecomeHealthy
 	}
+}
+
+func TestTarget_BufferedResponseLogsFinalStatusAfterInformationalResponse(t *testing.T) {
+	targetOptions := defaultTargetOptions
+	targetOptions.BufferResponses = true
+	targetOptions.MaxMemoryBufferSize = DefaultMaxMemoryBufferSize
+	target := testTargetWithOptions(t, targetOptions, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write([]byte("invalid"))
+	})
+
+	out := &strings.Builder{}
+	logger := slog.New(slog.NewJSONHandler(out, nil))
+	server := httptest.NewServer(WithLoggingMiddleware(logger, 80, 443, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r, err := target.StartRequest(r)
+		require.NoError(t, err)
+		target.SendRequest(w, r)
+	})))
+	t.Cleanup(server.Close)
+
+	resp, err := http.Get(server.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	server.Close()
+
+	logline := struct {
+		Status int `json:"status"`
+	}{}
+	require.NoError(t, json.NewDecoder(strings.NewReader(out.String())).Decode(&logline))
+	assert.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+	assert.Equal(t, http.StatusUnprocessableEntity, logline.Status)
 }

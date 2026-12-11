@@ -119,6 +119,16 @@ func (w *bufferedResponseWriter) Header() http.Header {
 }
 
 func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if !isFinalStatus(statusCode) {
+		// Informational responses such as 103 Early Hints precede the final
+		// response rather than replace it, so send them now with their own
+		// headers instead of buffering them as the response status.
+		if !w.headerWritten {
+			w.ResponseWriter.WriteHeader(statusCode)
+		}
+		return
+	}
+
 	if !w.headerWritten {
 		w.statusCode = statusCode
 		w.headerWritten = true

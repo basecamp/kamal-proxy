@@ -396,3 +396,53 @@ func (w *failingResponseWriter) Write(data []byte) (int, error) {
 	}
 	return w.body.Write(data)
 }
+
+func TestResponseBufferMiddleware_InformationalResponses(t *testing.T) {
+	serve := func(downstream *failingResponseWriter, handler http.HandlerFunc) {
+		req := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+		WithResponseBufferMiddleware(1024, 1024, handler).ServeHTTP(downstream, req)
+	}
+
+	t.Run("sent ahead of the buffered final response", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		serve(downstream, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Link", "</style.css>; rel=preload")
+			w.WriteHeader(http.StatusEarlyHints)
+			assert.Equal(t, []int{http.StatusEarlyHints}, downstream.statuses, "should not wait for the buffer")
+			assert.Equal(t, "</style.css>; rel=preload", downstream.header.Get("Link"))
+			w.Header().Del("Link")
+
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			w.Write([]byte("invalid"))
+		})
+
+		assert.Equal(t, []int{http.StatusEarlyHints, http.StatusUnprocessableEntity}, downstream.statuses)
+		assert.Equal(t, "invalid", downstream.body.String())
+	})
+
+	t.Run("do not prevent a streaming response from bypassing the buffer", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		serve(downstream, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("data: hello\n\n"))
+			assert.Equal(t, "data: hello\n\n", downstream.body.String(), "should be written without buffering")
+		})
+
+		assert.Equal(t, []int{http.StatusEarlyHints, http.StatusOK}, downstream.statuses)
+	})
+
+	t.Run("ignored after the final status", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		serve(downstream, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Write([]byte("created"))
+		})
+
+		assert.Equal(t, []int{http.StatusCreated}, downstream.statuses)
+		assert.Equal(t, "created", downstream.body.String())
+	})
+}
