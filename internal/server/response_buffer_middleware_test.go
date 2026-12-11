@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -236,4 +240,159 @@ func TestBufferedResponseWriter_ShouldSwitchToUnbuffered(t *testing.T) {
 			assert.Equal(t, tc.expected, result, tc.description)
 		})
 	}
+}
+
+func TestResponseBufferMiddleware_SendFailures(t *testing.T) {
+	sendRequest := func(t *testing.T, ctx context.Context, downstream *failingResponseWriter, maxMemBytes, maxBytes int64, handler http.HandlerFunc) (*loggingRequestContext, *errorResponse) {
+		t.Helper()
+		loggingContext := &loggingRequestContext{}
+		errorResp := &errorResponse{}
+		ctx = context.WithValue(ctx, contextKeyRequestContext, loggingContext)
+		ctx = context.WithValue(ctx, contextKeyErrorResponse, errorResp)
+		req := httptest.NewRequest(http.MethodGet, "http://app.example.com/asset", nil).WithContext(ctx)
+
+		WithResponseBufferMiddleware(maxMemBytes, maxBytes, handler).ServeHTTP(downstream, req)
+		return loggingContext, errorResp
+	}
+
+	writeBody := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			w.Write([]byte("body"))
+		}
+	}
+
+	t.Run("successful send is unchanged", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		loggingContext, errorResp := sendRequest(t, context.Background(), downstream, 1024, 0, writeBody(http.StatusOK))
+
+		assert.Equal(t, []int{http.StatusOK}, downstream.statuses)
+		assert.Equal(t, "body", downstream.body.String())
+		assert.Zero(t, errorResp.StatusCode)
+		assert.Empty(t, loggingContext.ResponseSendError)
+	})
+
+	t.Run("failure after commit does not append an error page", func(t *testing.T) {
+		downstream := newFailingResponseWriter(errors.New("broken pipe"))
+		loggingContext, errorResp := sendRequest(t, context.Background(), downstream, 1024, 0, writeBody(http.StatusPartialContent))
+
+		assert.Equal(t, []int{http.StatusPartialContent}, downstream.statuses)
+		assert.Zero(t, errorResp.StatusCode)
+		assert.Equal(t, "downstream_write", loggingContext.ResponseSendError)
+	})
+
+	t.Run("short write is a downstream failure", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		downstream.shortWrite = true
+		loggingContext, errorResp := sendRequest(t, context.Background(), downstream, 1024, 0, writeBody(http.StatusOK))
+
+		assert.Zero(t, errorResp.StatusCode)
+		assert.Equal(t, "downstream_write", loggingContext.ResponseSendError)
+	})
+
+	t.Run("read failure before commit still renders an error page", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		loggingContext, errorResp := sendRequest(t, context.Background(), downstream, 0, 0, func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("spilled body"))
+			w.(*bufferedResponseWriter).buffer.diskBuffer.Close()
+		})
+
+		assert.Empty(t, downstream.statuses)
+		assert.Zero(t, downstream.writes)
+		assert.Equal(t, http.StatusInternalServerError, errorResp.StatusCode)
+		assert.Empty(t, loggingContext.ResponseSendError)
+	})
+
+	t.Run("overflow still renders an error page", func(t *testing.T) {
+		downstream := newFailingResponseWriter(nil)
+		loggingContext, errorResp := sendRequest(t, context.Background(), downstream, 4, 8, func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("more than eight bytes"))
+		})
+
+		assert.Empty(t, downstream.statuses)
+		assert.Zero(t, downstream.writes)
+		assert.Equal(t, http.StatusInternalServerError, errorResp.StatusCode)
+		assert.Empty(t, loggingContext.ResponseSendError)
+	})
+
+	for name, ctx := range map[string]context.Context{
+		"net/http": context.WithValue(context.Background(), http.ServerContextKey, &http.Server{}),
+		"http3":    context.WithValue(context.Background(), http3.ServerContextKey, &http3.Server{}),
+	} {
+		t.Run("failure after commit aborts under "+name+" server", func(t *testing.T) {
+			downstream := newFailingResponseWriter(errors.New("stream reset"))
+			loggingContext := &loggingRequestContext{}
+			errorResp := &errorResponse{}
+			ctx := context.WithValue(ctx, contextKeyRequestContext, loggingContext)
+			ctx = context.WithValue(ctx, contextKeyErrorResponse, errorResp)
+
+			req := httptest.NewRequest(http.MethodGet, "http://app.example.com/asset", nil).WithContext(ctx)
+			middleware := WithResponseBufferMiddleware(1024, 0, writeBody(http.StatusPartialContent))
+
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() { middleware.ServeHTTP(downstream, req) })
+			assert.Zero(t, errorResp.StatusCode, "abort should happen before an error page is requested")
+			assert.Equal(t, "downstream_write", loggingContext.ResponseSendError)
+			assert.Equal(t, []int{http.StatusPartialContent}, downstream.statuses)
+		})
+	}
+}
+
+func TestResponseBufferMiddleware_ReadFailureAfterCommitAbortsResponse(t *testing.T) {
+	handler := WithResponseBufferMiddleware(4, 0, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("length") {
+			w.Header().Set("Content-Length", "16")
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("0123456789abcdef"))
+		w.(*bufferedResponseWriter).buffer.diskBuffer.Close()
+	}))
+
+	http1 := httptest.NewServer(handler)
+	t.Cleanup(http1.Close)
+	http2 := httptest.NewUnstartedServer(handler)
+	http2.EnableHTTP2 = true
+	http2.StartTLS()
+	t.Cleanup(http2.Close)
+
+	for _, server := range []*httptest.Server{http1, http2} {
+		for _, query := range []string{"", "?length"} {
+			resp, err := server.Client().Get(server.URL + "/" + query)
+			if err == nil {
+				var body []byte
+				body, err = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				assert.NotContains(t, string(body), http.StatusText(http.StatusInternalServerError))
+			}
+			assert.Error(t, err, "%s%s: a truncated response must not look complete", server.URL, query)
+		}
+	}
+}
+
+type failingResponseWriter struct {
+	header     http.Header
+	statuses   []int
+	body       strings.Builder
+	writes     int
+	writeError error
+	shortWrite bool
+}
+
+func newFailingResponseWriter(writeError error) *failingResponseWriter {
+	return &failingResponseWriter{header: http.Header{}, writeError: writeError}
+}
+
+func (w *failingResponseWriter) Header() http.Header { return w.header }
+func (w *failingResponseWriter) WriteHeader(statusCode int) {
+	w.statuses = append(w.statuses, statusCode)
+}
+
+func (w *failingResponseWriter) Write(data []byte) (int, error) {
+	w.writes++
+	if w.writeError != nil {
+		return 0, w.writeError
+	}
+	if w.shortWrite {
+		data = data[:len(data)/2]
+	}
+	return w.body.Write(data)
 }
