@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -120,4 +122,92 @@ func TestMiddleware_LoggingMiddlewareLogsClientIPHeaderAsRemoteAddr(t *testing.T
 	require.NoError(t, err)
 
 	assert.Equal(t, "203.0.113.7", logline.RemoteAddr)
+}
+
+func TestMiddleware_LoggingMiddlewareRecordsFirstFinalStatus(t *testing.T) {
+	testCases := []struct {
+		name     string
+		respond  func(w http.ResponseWriter)
+		expected int
+	}{
+		{"default without writes", func(w http.ResponseWriter) {}, http.StatusOK},
+		{"explicit status", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }, http.StatusNotFound},
+		{"later status ignored", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusPartialContent)
+			w.WriteHeader(http.StatusInternalServerError)
+		}, http.StatusPartialContent},
+		{"implicit status on write", func(w http.ResponseWriter) {
+			w.Write([]byte("x"))
+			w.WriteHeader(http.StatusInternalServerError)
+		}, http.StatusOK},
+		{"implicit status on flush", func(w http.ResponseWriter) {
+			w.(http.Flusher).Flush()
+			w.WriteHeader(http.StatusInternalServerError)
+		}, http.StatusOK},
+		{"informational status is not final", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.WriteHeader(http.StatusNoContent)
+		}, http.StatusNoContent},
+		{"informational status then implicit write", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusContinue)
+			w.Write([]byte("x"))
+		}, http.StatusOK},
+		{"switching protocols is final", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			w.WriteHeader(http.StatusInternalServerError)
+		}, http.StatusSwitchingProtocols},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := &strings.Builder{}
+			logger := slog.New(slog.NewJSONHandler(out, nil))
+			middleware := WithLoggingMiddleware(logger, 80, 443, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tc.respond(w)
+			}))
+
+			middleware.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil))
+
+			logline := struct {
+				Status int `json:"status"`
+			}{}
+			require.NoError(t, json.NewDecoder(strings.NewReader(out.String())).Decode(&logline))
+			assert.Equal(t, tc.expected, logline.Status)
+		})
+	}
+}
+
+func TestMiddleware_LoggingMiddlewareHijackRecordsSwitchingProtocolsOnlyBeforeCommit(t *testing.T) {
+	writer := newLoggerResponseWriter(&hijackableRecorder{httptest.NewRecorder()})
+	writer.Hijack()
+	assert.Equal(t, http.StatusSwitchingProtocols, writer.statusCode)
+
+	writer = newLoggerResponseWriter(&hijackableRecorder{httptest.NewRecorder()})
+	writer.WriteHeader(http.StatusOK)
+	writer.Hijack()
+	assert.Equal(t, http.StatusOK, writer.statusCode)
+}
+
+func TestMiddleware_LoggingMiddlewareLogsResponseSendError(t *testing.T) {
+	out := &strings.Builder{}
+	logger := slog.New(slog.NewJSONHandler(out, nil))
+	middleware := WithLoggingMiddleware(logger, 80, 443, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		LoggingRequestContext(r).ResponseSendError = "downstream_write"
+	}))
+
+	middleware.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil))
+
+	logline := struct {
+		RespSendError string `json:"resp_send_error"`
+	}{}
+	require.NoError(t, json.NewDecoder(strings.NewReader(out.String())).Decode(&logline))
+	assert.Equal(t, "downstream_write", logline.RespSendError)
+}
+
+type hijackableRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (r *hijackableRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, nil
 }

@@ -269,3 +269,37 @@ func testLoadBalancerWithHandlers(t *testing.T, handlers ...http.HandlerFunc) *L
 
 	return lb
 }
+
+func TestLoadBalancer_WriterAffinityIgnoresInformationalResponses(t *testing.T) {
+	writer := testTarget(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		if r.URL.Query().Has("opt-out") {
+			w.Header().Set(LoadBalancerAffinityOptOutHeader, "false")
+		}
+		w.Write([]byte("ok"))
+	})
+	reader := testReadOnlyTarget(t, func(w http.ResponseWriter, r *http.Request) {})
+
+	tl, err := NewTargetList([]string{writer.Address()}, []string{reader.Address()}, defaultTargetOptions)
+	require.NoError(t, err)
+	lb := NewLoadBalancer(tl, DefaultWriterAffinityTimeout, false)
+	t.Cleanup(lb.Dispose)
+	lb.WaitUntilHealthy(time.Second)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lb.StartRequest(w, r)()
+	}))
+	t.Cleanup(server.Close)
+
+	put := func(query string) *http.Response {
+		req, err := http.NewRequest(http.MethodPut, server.URL+"/"+query, nil)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		return resp
+	}
+
+	assert.Len(t, put("").Cookies(), 1)
+	assert.Empty(t, put("?opt-out").Cookies())
+}
