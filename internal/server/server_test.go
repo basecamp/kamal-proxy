@@ -628,6 +628,7 @@ func TestServer_BufferedResponseForwardsInformationalResponses(t *testing.T) {
 			assert.Equal(t, "invalid", string(body))
 			assert.Equal(t, []int{http.StatusEarlyHints}, informational)
 			assert.Equal(t, "</style.css>; rel=preload; as=style", link)
+			assert.Empty(t, resp.Header.Get("Link"), "informational headers should not carry over")
 		})
 	}
 }
