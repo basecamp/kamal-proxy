@@ -24,6 +24,8 @@ type loggingRequestContext struct {
 	RequestHeaders  []string
 	ResponseHeaders []string
 	ExcludeMetrics  bool
+
+	ResponseSendError string
 }
 
 type LoggingMiddleware struct {
@@ -104,6 +106,10 @@ func (h *LoggingMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.String("query", r.URL.RawQuery),
 		}
 
+		if loggingRequestContext.ResponseSendError != "" {
+			attrs = append(attrs, slog.String("resp_send_error", loggingRequestContext.ResponseSendError))
+		}
+
 		attrs = append(attrs, h.retrieveCustomHeaders(loggingRequestContext.RequestHeaders, r.Header, "req")...)
 		attrs = append(attrs, h.retrieveCustomHeaders(loggingRequestContext.ResponseHeaders, writer.Header(), "resp")...)
 		h.logger.LogAttrs(context.Background(), slog.LevelInfo, "Request", attrs...)
@@ -130,20 +136,26 @@ type loggerResponseWriter struct {
 	http.ResponseWriter
 	statusCode   int
 	bytesWritten int64
+	wroteHeader  bool
 }
 
 func newLoggerResponseWriter(w http.ResponseWriter) *loggerResponseWriter {
-	return &loggerResponseWriter{w, http.StatusOK, 0}
+	return &loggerResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 }
 
-// WriteHeader is used to capture the status code
+// WriteHeader captures the first final status code. Informational responses
+// are not final, and once a final status is sent later calls cannot change it.
 func (r *loggerResponseWriter) WriteHeader(statusCode int) {
-	r.statusCode = statusCode
+	if !r.wroteHeader && isFinalStatus(statusCode) {
+		r.statusCode = statusCode
+		r.wroteHeader = true
+	}
 	r.ResponseWriter.WriteHeader(statusCode)
 }
 
 // Write is used to capture the amount of data written
 func (r *loggerResponseWriter) Write(b []byte) (int, error) {
+	r.wroteHeader = true
 	bytesWritten, err := r.ResponseWriter.Write(b)
 	r.bytesWritten += int64(bytesWritten)
 	return bytesWritten, err
@@ -156,8 +168,9 @@ func (r *loggerResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 
 	con, rw, err := hijacker.Hijack()
-	if err == nil {
+	if err == nil && !r.wroteHeader {
 		r.statusCode = http.StatusSwitchingProtocols
+		r.wroteHeader = true
 	}
 	return con, rw, err
 }
@@ -169,6 +182,11 @@ func (r *loggerResponseWriter) Unwrap() http.ResponseWriter {
 func (r *loggerResponseWriter) Flush() {
 	flusher, ok := r.ResponseWriter.(http.Flusher)
 	if ok {
+		r.wroteHeader = true
 		flusher.Flush()
 	}
+}
+
+func isFinalStatus(statusCode int) bool {
+	return statusCode >= 200 || statusCode == http.StatusSwitchingProtocols
 }

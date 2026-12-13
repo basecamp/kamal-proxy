@@ -3,9 +3,14 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -675,5 +680,82 @@ func (c *testHealthConsumer) waitUntilHealthy() error {
 		return nil
 	case <-time.After(5 * time.Second):
 		return ErrorTargetFailedToBecomeHealthy
+	}
+}
+
+func TestTarget_BufferedResponseLogsFinalStatusAfterInformationalResponse(t *testing.T) {
+	targetOptions := defaultTargetOptions
+	targetOptions.BufferResponses = true
+	targetOptions.MaxMemoryBufferSize = DefaultMaxMemoryBufferSize
+	target := testTargetWithOptions(t, targetOptions, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write([]byte("invalid"))
+	})
+
+	out := &strings.Builder{}
+	logger := slog.New(slog.NewJSONHandler(out, nil))
+	server := httptest.NewServer(WithLoggingMiddleware(logger, 80, 443, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r, err := target.StartRequest(r)
+		require.NoError(t, err)
+		target.SendRequest(w, r)
+	})))
+	t.Cleanup(server.Close)
+
+	resp, err := http.Get(server.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	server.Close()
+
+	logline := struct {
+		Status int `json:"status"`
+	}{}
+	require.NoError(t, json.NewDecoder(strings.NewReader(out.String())).Decode(&logline))
+	assert.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+	assert.Equal(t, http.StatusUnprocessableEntity, logline.Status)
+}
+
+func TestTarget_InformationalResponseHeadersDoNotLeakIntoFinalResponse(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffered=%v", buffered), func(t *testing.T) {
+			targetOptions := defaultTargetOptions
+			targetOptions.BufferResponses = buffered
+			targetOptions.MaxMemoryBufferSize = DefaultMaxMemoryBufferSize
+			target := testTargetWithOptions(t, targetOptions, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Link", "</style.css>; rel=preload")
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Del("Link")
+
+				w.Header().Set("X-Final", "yes")
+				w.Write([]byte("ok"))
+			})
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Alt-Svc", `h3=":443"`)
+				r, err := target.StartRequest(r)
+				require.NoError(t, err)
+				target.SendRequest(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			var informationalLink string
+			trace := &httptrace.ClientTrace{
+				Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+					informationalLink = header.Get("Link")
+					return nil
+				},
+			}
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, server.URL, nil)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+
+			assert.Equal(t, "</style.css>; rel=preload", informationalLink)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Link"))
+			assert.Equal(t, "yes", resp.Header.Get("X-Final"))
+			assert.Equal(t, `h3=":443"`, resp.Header.Get("Alt-Svc"), "headers set outside the target should be kept")
+		})
 	}
 }

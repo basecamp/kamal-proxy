@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"testing"
 
 	"github.com/quic-go/quic-go/http3"
@@ -549,4 +551,84 @@ func sendLegacyClientHello(t *testing.T, port int, serverName string) byte {
 	require.NoError(t, err)
 
 	return response[0]
+}
+
+func TestServer_BufferedResponseForwardsInformationalResponses(t *testing.T) {
+	target := testTarget(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/form" {
+			return
+		}
+
+		w.Header().Set("Link", "</style.css>; rel=preload; as=style")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write([]byte("invalid"))
+	})
+	server := testServer(t, true)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"localhost"}
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	targetOptions := defaultTargetOptions
+	targetOptions.BufferResponses = true
+	targetOptions.MaxMemoryBufferSize = DefaultMaxMemoryBufferSize
+
+	var result bool
+	require.NoError(t, server.commandHandler.Deploy(DeployArgs{
+		TargetURLs:        []string{target.Address()},
+		DeploymentOptions: defaultDeploymentOptions,
+		ServiceOptions:    serviceOptions,
+		TargetOptions:     targetOptions,
+	}, &result))
+
+	http3Transport := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}}
+	t.Cleanup(func() { _ = http3Transport.Close() })
+
+	transports := []struct {
+		proto     string
+		transport http.RoundTripper
+	}{
+		{"HTTP/1.1", &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}},
+		{"HTTP/2.0", &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: true}},
+		{"HTTP/3.0", http3Transport},
+	}
+
+	for _, tc := range transports {
+		proto, transport := tc.proto, tc.transport
+		t.Run(proto, func(t *testing.T) {
+			var informational []int
+			var link string
+			trace := &httptrace.ClientTrace{
+				Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+					informational = append(informational, code)
+					link = header.Get("Link")
+					return nil
+				},
+			}
+
+			uri := fmt.Sprintf("https://localhost:%d/form", server.HttpsPort())
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, uri, nil)
+			require.NoError(t, err)
+
+			resp, err := (&http.Client{Transport: transport}).Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			assert.Equal(t, proto, resp.Proto)
+			assert.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+			assert.Equal(t, "invalid", string(body))
+			assert.Equal(t, []int{http.StatusEarlyHints}, informational)
+			assert.Equal(t, "</style.css>; rel=preload; as=style", link)
+			assert.Empty(t, resp.Header.Get("Link"), "informational headers should not carry over")
+		})
+	}
 }

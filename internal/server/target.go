@@ -514,6 +514,11 @@ func (w *targetResponseWriter) Header() http.Header {
 }
 
 func (w *targetResponseWriter) WriteHeader(statusCode int) {
+	if !isFinalStatus(statusCode) {
+		w.writeInformationalHeader(statusCode)
+		return
+	}
+
 	if w.cookieScope != nil {
 		w.cookieScope.ApplyToHeader(w.header)
 	}
@@ -521,6 +526,24 @@ func (w *targetResponseWriter) WriteHeader(statusCode int) {
 
 	w.ResponseWriter.WriteHeader(statusCode)
 	w.headerWritten = true
+}
+
+// writeInformationalHeader sends a 1xx response with its own headers. The
+// downstream header map is not cleared after a 1xx is written, so restore it
+// to keep those headers out of the final response.
+func (w *targetResponseWriter) writeInformationalHeader(statusCode int) {
+	if w.cookieScope != nil {
+		w.cookieScope.ApplyToHeader(w.header)
+	}
+
+	header := w.ResponseWriter.Header()
+	saved := header.Clone()
+	maps.Copy(header, w.header)
+
+	w.ResponseWriter.WriteHeader(statusCode)
+
+	clear(header)
+	maps.Copy(header, saved)
 }
 
 func (w *targetResponseWriter) Write(b []byte) (int, error) {
