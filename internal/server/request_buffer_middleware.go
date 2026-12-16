@@ -21,6 +21,14 @@ func WithRequestBufferMiddleware(maxMemBytes, maxBytes int64, next http.Handler)
 }
 
 func (h *RequestBufferMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// A body that declares a length over the limit would only be buffered to
+	// be refused, so refuse it before reading any of it. A body with no
+	// declared length is still capped as it's buffered.
+	if h.maxBytes > 0 && r.ContentLength > h.maxBytes {
+		SetErrorResponse(w, r, http.StatusRequestEntityTooLarge, nil)
+		return
+	}
+
 	requestBuffer, err := NewBufferedReadCloser(r.Body, h.maxBytes, h.maxMemBytes)
 	if err != nil {
 		if errors.Is(err, ErrMaximumSizeExceeded) {
