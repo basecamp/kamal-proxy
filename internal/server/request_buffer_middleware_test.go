@@ -40,6 +40,61 @@ func TestRequestBufferMiddleware(t *testing.T) {
 	})
 }
 
+func TestRequestBufferMiddleware_BodyOverTheLimit(t *testing.T) {
+	sendRequest := func(maxBytes, contentLength int64, body *readCountingReader) (*httptest.ResponseRecorder, bool) {
+		nextCalled := false
+		middleware := WithRequestBufferMiddleware(4, maxBytes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			io.Copy(io.Discard, r.Body)
+		}))
+
+		req := httptest.NewRequest("POST", "http://app.example.com/somepath", body)
+		req.ContentLength = contentLength
+		rec := httptest.NewRecorder()
+
+		middleware.ServeHTTP(rec, req)
+		return rec, nextCalled
+	}
+
+	body := "this request body is much too large"
+
+	t.Run("declared length is refused without reading the body", func(t *testing.T) {
+		reader := &readCountingReader{r: strings.NewReader(body)}
+		w, nextCalled := sendRequest(8, int64(len(body)), reader)
+
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Result().StatusCode)
+		assert.Zero(t, reader.reads, "body should not be read")
+		assert.False(t, nextCalled)
+	})
+
+	t.Run("undeclared length is refused once the limit is read", func(t *testing.T) {
+		reader := &readCountingReader{r: strings.NewReader(body)}
+		w, nextCalled := sendRequest(8, -1, reader)
+
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Result().StatusCode)
+		assert.NotZero(t, reader.reads)
+		assert.False(t, nextCalled)
+	})
+
+	t.Run("declared length is not checked without a limit", func(t *testing.T) {
+		reader := &readCountingReader{r: strings.NewReader(body)}
+		w, nextCalled := sendRequest(0, int64(len(body)), reader)
+
+		assert.Equal(t, http.StatusOK, w.Result().StatusCode)
+		assert.True(t, nextCalled)
+	})
+}
+
+type readCountingReader struct {
+	r     io.Reader
+	reads int
+}
+
+func (c *readCountingReader) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
 func TestRequestBufferMiddleware_MalformedChunkedEncoding(t *testing.T) {
 	middleware := WithRequestBufferMiddleware(1024, 4096, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
