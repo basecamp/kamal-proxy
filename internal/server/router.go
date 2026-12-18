@@ -132,11 +132,24 @@ func (r *Router) RestoreLastSavedState() error {
 	}
 	defer f.Close()
 
-	var services []*Service
-	err = json.NewDecoder(f).Decode(&services)
+	var savedServices []json.RawMessage
+	err = json.NewDecoder(f).Decode(&savedServices)
 	if err != nil {
 		slog.Error("Failed to decode saved state", "path", r.statePath, "error", err)
 		return err
+	}
+
+	// Restore each service on its own, so one that can't be restored (for
+	// example, because its TLS certificate can't be read) doesn't take every
+	// other service on the host down with it.
+	services := make([]*Service, 0, len(savedServices))
+	for _, data := range savedServices {
+		var service *Service
+		if err := json.Unmarshal(data, &service); err != nil {
+			slog.Error("Failed to restore service from saved state", "path", r.statePath, "service", savedServiceName(data), "error", err)
+			continue
+		}
+		services = append(services, service)
 	}
 
 	r.withWriteLock(func() error {
@@ -685,4 +698,14 @@ func (r *Router) withWriteLock(fn func() error) error {
 	defer r.serviceLock.Unlock()
 
 	return fn()
+}
+
+func savedServiceName(data json.RawMessage) string {
+	var saved struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return ""
+	}
+	return saved.Name
 }
