@@ -27,6 +27,7 @@ func Execute() {
 	rootCmd.AddCommand(newStopCommand().cmd)
 	rootCmd.AddCommand(newResumeCommand().cmd)
 	rootCmd.AddCommand(newListCommand().cmd)
+	rootCmd.AddCommand(newWatchCommand().cmd)
 	rootCmd.AddCommand(newRolloutCommand().cmd)
 	rootCmd.AddCommand(newVersionCommand().cmd)
 

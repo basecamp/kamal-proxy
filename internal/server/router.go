@@ -52,6 +52,7 @@ type Router struct {
 	statePath   string
 	services    *ServiceMap
 	serviceLock sync.RWMutex
+	events      *EventHub
 }
 
 type ServiceDescription struct {
@@ -99,7 +100,22 @@ func NewRouter(statePath string) *Router {
 	return &Router{
 		statePath: statePath,
 		services:  NewServiceMap(),
+		events:    NewEventHub(),
 	}
+}
+
+func (r *Router) Events() *EventHub {
+	return r.events
+}
+
+func (r *Router) Close() {
+	r.events.Close()
+	r.withReadLock(func() error {
+		for _, service := range r.services.All() {
+			service.idleController.Dispose()
+		}
+		return nil
+	})
 }
 
 func (r *Router) RestoreLastSavedState() error {
@@ -124,6 +140,7 @@ func (r *Router) RestoreLastSavedState() error {
 	r.withWriteLock(func() error {
 		r.services = NewServiceMap()
 		for _, service := range services {
+			service.SetIdleHandler(r.idleChangeHandler(service.name))
 			r.services.Set(service)
 		}
 
@@ -156,6 +173,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func (r *Router) DeployService(name string, targetURLs, readerURLs []string, options ServiceOptions, targetOptions TargetOptions, deploymentOptions DeploymentOptions) error {
 	if err := options.Validate(); err != nil {
+		r.publishDeployFailed(name, targetURLs, readerURLs, err)
 		return err
 	}
 
@@ -164,6 +182,7 @@ func (r *Router) DeployService(name string, targetURLs, readerURLs []string, opt
 
 	lb, err := r.createLoadBalancer(targetURLs, readerURLs, options, targetOptions, deploymentOptions)
 	if err != nil {
+		r.publishDeployFailed(name, targetURLs, readerURLs, err)
 		return err
 	}
 
@@ -171,6 +190,7 @@ func (r *Router) DeployService(name string, targetURLs, readerURLs []string, opt
 		return r.createOrUpdateService(name, options, targetOptions)
 	})
 	if err != nil {
+		r.publishDeployFailed(name, targetURLs, readerURLs, err)
 		return err
 	}
 
@@ -180,12 +200,23 @@ func (r *Router) DeployService(name string, targetURLs, readerURLs []string, opt
 	}
 
 	slog.Info("Deployed", "service", name, "targets", targetURLs, "hosts", options.Hosts, "paths", options.PathPrefixes, "tls", options.TLSEnabled)
+	r.events.Publish(Event{
+		Event:   EventDeploySucceeded,
+		Service: name,
+		Data: DeploySucceededData{
+			Targets:      slices.Clone(targetURLs),
+			ReadTargets:  slices.Clone(readerURLs),
+			Hosts:        displayHosts(options.Hosts),
+			PathPrefixes: slices.Clone(options.PathPrefixes),
+		},
+	})
 	return nil
 }
 
 func (r *Router) SetRolloutTargets(name string, targetURLs, readerURLs []string, deploymentOptions DeploymentOptions) error {
 	service := r.serviceForName(name)
 	if service == nil {
+		r.publishRolloutFailed(name, targetURLs, readerURLs, ErrorServiceNotFound)
 		return ErrorServiceNotFound
 	}
 
@@ -193,6 +224,7 @@ func (r *Router) SetRolloutTargets(name string, targetURLs, readerURLs []string,
 
 	lb, err := r.createLoadBalancer(targetURLs, readerURLs, service.options, service.targetOptions, deploymentOptions)
 	if err != nil {
+		r.publishRolloutFailed(name, targetURLs, readerURLs, err)
 		return err
 	}
 
@@ -200,6 +232,7 @@ func (r *Router) SetRolloutTargets(name string, targetURLs, readerURLs []string,
 		return service, nil
 	})
 	if err != nil {
+		r.publishRolloutFailed(name, targetURLs, readerURLs, err)
 		return err
 	}
 
@@ -209,6 +242,14 @@ func (r *Router) SetRolloutTargets(name string, targetURLs, readerURLs []string,
 	}
 
 	slog.Info("Deployed for rollout", "service", name, "targets", targetURLs)
+	r.events.Publish(Event{
+		Event:   EventRolloutDeployed,
+		Service: name,
+		Data: RolloutDeployedData{
+			Targets:     slices.Clone(targetURLs),
+			ReadTargets: slices.Clone(readerURLs),
+		},
+	})
 	return nil
 }
 
@@ -220,7 +261,19 @@ func (r *Router) SetRolloutSplit(name string, percent int, allowList []string) e
 		return ErrorServiceNotFound
 	}
 
-	return service.SetRolloutSplit(percent, allowList)
+	if err := service.SetRolloutSplit(percent, allowList); err != nil {
+		return err
+	}
+
+	r.events.Publish(Event{
+		Event:   EventRolloutUpdated,
+		Service: name,
+		Data: RolloutUpdatedData{
+			Percentage: percent,
+			Allowlist:  slices.Clone(allowList),
+		},
+	})
+	return nil
 }
 
 func (r *Router) EnableRollout(name string) error {
@@ -231,7 +284,12 @@ func (r *Router) EnableRollout(name string) error {
 		return ErrorServiceNotFound
 	}
 
-	return service.EnableRollout()
+	if err := service.EnableRollout(); err != nil {
+		return err
+	}
+
+	r.events.Publish(Event{Event: EventRolloutEnabled, Service: name})
+	return nil
 }
 
 func (r *Router) DisableRollout(name string) error {
@@ -242,7 +300,12 @@ func (r *Router) DisableRollout(name string) error {
 		return ErrorServiceNotFound
 	}
 
-	return service.DisableRollout()
+	if err := service.DisableRollout(); err != nil {
+		return err
+	}
+
+	r.events.Publish(Event{Event: EventRolloutDisabled, Service: name})
+	return nil
 }
 
 func (r *Router) RemoveRolloutTargets(name string, drainTimeout time.Duration) error {
@@ -261,13 +324,14 @@ func (r *Router) RemoveRolloutTargets(name string, drainTimeout time.Duration) e
 	removed.Dispose()
 	removed.DrainAll(drainTimeout)
 
+	r.events.Publish(Event{Event: EventRolloutRemoved, Service: name})
 	return nil
 }
 
 func (r *Router) RemoveService(name string) error {
 	defer r.saveStateSnapshot()
 
-	return r.withWriteLock(func() error {
+	err := r.withWriteLock(func() error {
 		service := r.services.Get(name)
 		if service == nil {
 			return ErrorServiceNotFound
@@ -278,6 +342,12 @@ func (r *Router) RemoveService(name string) error {
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	r.events.Publish(Event{Event: EventServiceRemoved, Service: name})
+	return nil
 }
 
 func (r *Router) PauseService(name string, drainTimeout time.Duration, pauseTimeout time.Duration) error {
@@ -288,7 +358,12 @@ func (r *Router) PauseService(name string, drainTimeout time.Duration, pauseTime
 		return ErrorServiceNotFound
 	}
 
-	return service.Pause(drainTimeout, pauseTimeout)
+	if err := service.Pause(drainTimeout, pauseTimeout); err != nil {
+		return err
+	}
+
+	r.events.Publish(Event{Event: EventServicePaused, Service: name})
+	return nil
 }
 
 func (r *Router) StopService(name string, drainTimeout time.Duration, message string) error {
@@ -299,7 +374,16 @@ func (r *Router) StopService(name string, drainTimeout time.Duration, message st
 		return ErrorServiceNotFound
 	}
 
-	return service.Stop(drainTimeout, message)
+	if err := service.Stop(drainTimeout, message); err != nil {
+		return err
+	}
+
+	var data any
+	if message != "" {
+		data = ServiceStoppedData{Message: message}
+	}
+	r.events.Publish(Event{Event: EventServiceStopped, Service: name, Data: data})
+	return nil
 }
 
 func (r *Router) ResumeService(name string) error {
@@ -310,7 +394,12 @@ func (r *Router) ResumeService(name string) error {
 		return ErrorServiceNotFound
 	}
 
-	return service.Resume()
+	if err := service.Resume(); err != nil {
+		return err
+	}
+
+	r.events.Publish(Event{Event: EventServiceResumed, Service: name})
+	return nil
 }
 
 func (r *Router) ListActiveServices() ServiceDescriptionMap {
@@ -363,11 +452,56 @@ func (r *Router) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, e
 func (r *Router) createOrUpdateService(name string, options ServiceOptions, targetOptions TargetOptions) (*Service, error) {
 	service := r.services.Get(name)
 	if service == nil {
-		return NewService(name, options, targetOptions)
+		return newService(name, options, targetOptions, r.idleChangeHandler(name))
 	}
 
 	err := service.UpdateOptions(options, targetOptions)
 	return service, err
+}
+
+func (r *Router) idleChangeHandler(name string) func(bool) {
+	return func(idle bool) {
+		eventType := EventServiceActive
+		if idle {
+			eventType = EventServiceIdle
+		}
+		r.events.Publish(Event{Event: eventType, Service: name})
+	}
+}
+
+func (r *Router) publishDeployFailed(name string, targetURLs, readerURLs []string, err error) {
+	r.events.Publish(Event{
+		Event:   EventDeployFailed,
+		Service: name,
+		Data: DeployFailedData{
+			Targets:     slices.Clone(targetURLs),
+			ReadTargets: slices.Clone(readerURLs),
+			Error:       err.Error(),
+		},
+	})
+}
+
+func (r *Router) publishRolloutFailed(name string, targetURLs, readerURLs []string, err error) {
+	r.events.Publish(Event{
+		Event:   EventRolloutFailed,
+		Service: name,
+		Data: RolloutFailedData{
+			Targets:     slices.Clone(targetURLs),
+			ReadTargets: slices.Clone(readerURLs),
+			Error:       err.Error(),
+		},
+	})
+}
+
+func displayHosts(hosts []string) []string {
+	result := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if host == "" {
+			host = "*"
+		}
+		result = append(result, host)
+	}
+	return result
 }
 
 func (r *Router) createLoadBalancer(targetURLs, readerURLs []string, options ServiceOptions, targetOptions TargetOptions, deploymentOptions DeploymentOptions) (*LoadBalancer, error) {
