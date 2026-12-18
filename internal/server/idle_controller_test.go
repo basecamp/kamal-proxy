@@ -169,6 +169,31 @@ func TestIdleController_SuspendPreventsTimersOnDrainAndUpdate(t *testing.T) {
 			t.Fatal("timed out waiting for idle after resume")
 		}
 	})
+
+	t.Run("unsuspending restarts idle timer without request or resume", func(t *testing.T) {
+		changes := make(chan bool, 2)
+		ic := NewIdleController(40*time.Millisecond, func(idle bool) {
+			changes <- idle
+		})
+		defer ic.Dispose()
+
+		ic.Suspend()
+
+		select {
+		case state := <-changes:
+			t.Fatalf("unexpected state change while suspended: %v", state)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		ic.Unsuspend()
+
+		select {
+		case idle := <-changes:
+			assert.True(t, idle)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for idle after unsuspend")
+		}
+	})
 }
 
 func TestIdleController_PreservesTransitionOrderUnderConcurrency(t *testing.T) {
