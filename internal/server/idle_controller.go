@@ -116,6 +116,20 @@ func (c *IdleController) Suspend() {
 	c.stopTimerLocked()
 }
 
+func (c *IdleController) Unsuspend() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	if !c.suspended {
+		return
+	}
+
+	c.suspended = false
+	if !c.disposed && c.timeout > 0 && !c.idle && c.inflight == 0 {
+		c.startTimerLocked()
+	}
+}
+
 func (c *IdleController) Resume() {
 	c.lock.Lock()
 	defer c.lock.Unlock()

@@ -48,6 +48,22 @@ func NewPauseController() *PauseController {
 	return &PauseController{}
 }
 
+func (p *PauseController) MarshalJSON() ([]byte, error) {
+	p.lock.RLock()
+	state := struct {
+		State       PauseState    `json:"state"`
+		StopMessage string        `json:"stop_message"`
+		FailAfter   time.Duration `json:"fail_after"`
+	}{
+		State:       p.State,
+		StopMessage: p.StopMessage,
+		FailAfter:   p.FailAfter,
+	}
+	p.lock.RUnlock()
+
+	return json.Marshal(state)
+}
+
 func (p *PauseController) UnmarshalJSON(data []byte) error {
 	type alias PauseController // Avoid infinite recursion when we call Unmarshal
 	err := json.Unmarshal(data, (*alias)(p))

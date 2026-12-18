@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -163,10 +164,22 @@ func TestRouter_StoppedServiceDoesNotEmitActiveOrIdle(t *testing.T) {
 
 	<-requestStarted
 
+	service := router.serviceForName("app")
+	require.NotNil(t, service)
+
 	stopDone := make(chan error, 1)
 	go func() {
 		stopDone <- router.StopService("app", time.Second, "down")
 	}()
+
+	require.Eventually(t, func() bool {
+		service.lifecycleLock.Lock()
+		defer service.lifecycleLock.Unlock()
+		service.idleController.lock.Lock()
+		suspended := service.idleController.suspended
+		service.idleController.lock.Unlock()
+		return service.pauseController.GetState() == PauseStateStopped && suspended
+	}, time.Second, time.Millisecond)
 
 	close(releaseRequest)
 	assert.Equal(t, http.StatusOK, <-reqDone)
@@ -176,18 +189,125 @@ func TestRouter_StoppedServiceDoesNotEmitActiveOrIdle(t *testing.T) {
 	status, _ := sendGETRequest(router, "http://example.com/hello")
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 
+	select {
+	case unexpected := <-sub.Events():
+		t.Fatalf("stopped service should not emit event after drain, got %s", unexpected.Event)
+	case <-time.After(120 * time.Millisecond):
+	}
+
 	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
 
 	select {
 	case unexpected := <-sub.Events():
-		t.Fatalf("stopped service should not emit event, got %s", unexpected.Event)
+		t.Fatalf("stopped service should not emit event after redeploy, got %s", unexpected.Event)
 	case <-time.After(120 * time.Millisecond):
 	}
 
 	require.NoError(t, router.ResumeService("app"))
 	assert.Equal(t, EventServiceResumed, expectEvent(t, sub.Events()).Event)
 	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)
+}
+
+func TestRouter_ConcurrentIdleLifecycleAndRedeploy(t *testing.T) {
+	t.Run("concurrent redeploy, lifecycle commands, and idle snapshots", func(t *testing.T) {
+		router := testRouter(t)
+		defer router.Close()
+
+		_, target1 := testBackend(t, "one", http.StatusOK)
+		_, target2 := testBackend(t, "two", http.StatusOK)
+
+		serviceOptions := defaultServiceOptions
+		serviceOptions.IdleTimeout = 5 * time.Millisecond
+		require.NoError(t, router.DeployService("app", []string{target1}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := range 20 {
+				opts := serviceOptions
+				if i%2 == 0 {
+					opts.IdleTimeout = 5 * time.Millisecond
+				} else {
+					opts.IdleTimeout = 8 * time.Millisecond
+				}
+				_ = router.DeployService("app", []string{target2}, defaultEmptyReaders, opts, defaultTargetOptions, defaultDeploymentOptions)
+			}
+		})
+		wg.Go(func() {
+			for range 30 {
+				_ = router.StopService("app", 10*time.Millisecond, "down")
+			}
+		})
+		wg.Go(func() {
+			for range 30 {
+				_ = router.ResumeService("app")
+			}
+		})
+		wg.Go(func() {
+			for range 30 {
+				_ = router.PauseService("app", 10*time.Millisecond, 10*time.Millisecond)
+			}
+		})
+		wg.Wait()
+
+		service := router.serviceForName("app")
+		require.NotNil(t, service)
+
+		service.lifecycleLock.Lock()
+		pauseState := service.pauseController.GetState()
+		service.idleController.lock.Lock()
+		suspended := service.idleController.suspended
+		service.idleController.lock.Unlock()
+		service.lifecycleLock.Unlock()
+
+		assert.Equal(t, pauseState == PauseStateStopped, suspended)
+	})
+
+	t.Run("concurrent requests, lifecycle commands, and idle snapshots", func(t *testing.T) {
+		router := testRouter(t)
+		defer router.Close()
+
+		_, target := testBackend(t, "ok", http.StatusOK)
+
+		serviceOptions := defaultServiceOptions
+		serviceOptions.IdleTimeout = 5 * time.Millisecond
+		require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for range 30 {
+				_ = router.StopService("app", 10*time.Millisecond, "down")
+			}
+		})
+		wg.Go(func() {
+			for range 30 {
+				_ = router.ResumeService("app")
+			}
+		})
+		wg.Go(func() {
+			for range 30 {
+				_ = router.PauseService("app", 10*time.Millisecond, 10*time.Millisecond)
+			}
+		})
+		wg.Go(func() {
+			for range 40 {
+				sendGETRequest(router, "http://example.com/")
+			}
+		})
+		wg.Wait()
+
+		service := router.serviceForName("app")
+		require.NotNil(t, service)
+
+		service.lifecycleLock.Lock()
+		pauseState := service.pauseController.GetState()
+		service.idleController.lock.Lock()
+		suspended := service.idleController.suspended
+		service.idleController.lock.Unlock()
+		service.lifecycleLock.Unlock()
+
+		assert.Equal(t, pauseState == PauseStateStopped, suspended)
+	})
 }
 
 func TestRouter_RestoresIdleStateImmediatelyAfterIdleTransition(t *testing.T) {

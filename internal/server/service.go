@@ -214,9 +214,10 @@ type Service struct {
 	options       ServiceOptions
 	targetOptions TargetOptions
 
-	active      *LoadBalancer
-	rollout     *LoadBalancer
-	serviceLock sync.RWMutex
+	active        *LoadBalancer
+	rollout       *LoadBalancer
+	serviceLock   sync.RWMutex
+	lifecycleLock sync.Mutex
 
 	pauseController   *PauseController
 	rolloutController *RolloutController
@@ -253,6 +254,9 @@ func (s *Service) UpdateOptions(options ServiceOptions, targetOptions TargetOpti
 }
 
 func (s *Service) SetIdleHandler(onIdleChange func(bool)) {
+	s.lifecycleLock.Lock()
+	defer s.lifecycleLock.Unlock()
+
 	suspended := s.pauseController.GetState() == PauseStateStopped
 	s.idleController.Configure(s.options.IdleTimeout, suspended, onIdleChange)
 }
@@ -484,12 +488,16 @@ func (s *Service) UnmarshalJSON(data []byte) error {
 }
 
 func (s *Service) Stop(drainTimeout time.Duration, message string) error {
+	s.lifecycleLock.Lock()
 	err := s.pauseController.Stop(message)
+	if err == nil {
+		s.idleController.Suspend()
+	}
+	s.lifecycleLock.Unlock()
 	if err != nil {
 		return err
 	}
 
-	s.idleController.Suspend()
 	slog.Info("Service stopped", "service", s.name)
 
 	s.Drain(drainTimeout)
@@ -498,7 +506,12 @@ func (s *Service) Stop(drainTimeout time.Duration, message string) error {
 }
 
 func (s *Service) Pause(drainTimeout time.Duration, pauseTimeout time.Duration) error {
+	s.lifecycleLock.Lock()
 	err := s.pauseController.Pause(pauseTimeout)
+	if err == nil {
+		s.idleController.Unsuspend()
+	}
+	s.lifecycleLock.Unlock()
 	if err != nil {
 		return err
 	}
@@ -511,12 +524,16 @@ func (s *Service) Pause(drainTimeout time.Duration, pauseTimeout time.Duration) 
 }
 
 func (s *Service) Resume() error {
+	s.lifecycleLock.Lock()
 	err := s.pauseController.Resume()
+	if err == nil {
+		s.idleController.Resume()
+	}
+	s.lifecycleLock.Unlock()
 	if err != nil {
 		return err
 	}
 
-	s.idleController.Resume()
 	slog.Info("Service resumed", "service", s.name)
 	return nil
 }

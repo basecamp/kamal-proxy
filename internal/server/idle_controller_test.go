@@ -117,31 +117,58 @@ func TestIdleController_JSONPersistence(t *testing.T) {
 }
 
 func TestIdleController_SuspendPreventsTimersOnDrainAndUpdate(t *testing.T) {
-	changes := make(chan bool, 2)
-	ic := NewIdleController(40*time.Millisecond, func(idle bool) {
-		changes <- idle
+	t.Run("draining request after suspend does not start timer", func(t *testing.T) {
+		changes := make(chan bool, 2)
+		ic := NewIdleController(40*time.Millisecond, func(idle bool) {
+			changes <- idle
+		})
+		defer ic.Dispose()
+
+		require.True(t, ic.StartRequest())
+		ic.Suspend()
+		ic.EndRequest()
+
+		select {
+		case state := <-changes:
+			t.Fatalf("unexpected state change while suspended after drain: %v", state)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		ic.Resume()
+
+		select {
+		case idle := <-changes:
+			assert.True(t, idle)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for idle after resume")
+		}
 	})
-	defer ic.Dispose()
 
-	require.True(t, ic.StartRequest())
-	ic.Suspend()
-	ic.EndRequest()
-	ic.UpdateTimeout(40 * time.Millisecond)
+	t.Run("updating timeout while suspended does not start timer", func(t *testing.T) {
+		changes := make(chan bool, 2)
+		ic := NewIdleController(40*time.Millisecond, func(idle bool) {
+			changes <- idle
+		})
+		defer ic.Dispose()
 
-	select {
-	case state := <-changes:
-		t.Fatalf("unexpected state change while suspended: %v", state)
-	case <-time.After(100 * time.Millisecond):
-	}
+		ic.Suspend()
+		ic.UpdateTimeout(40 * time.Millisecond)
 
-	ic.Resume()
+		select {
+		case state := <-changes:
+			t.Fatalf("unexpected state change while suspended after update: %v", state)
+		case <-time.After(100 * time.Millisecond):
+		}
 
-	select {
-	case idle := <-changes:
-		assert.True(t, idle)
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for idle after resume")
-	}
+		ic.Resume()
+
+		select {
+		case idle := <-changes:
+			assert.True(t, idle)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for idle after resume")
+		}
+	})
 }
 
 func TestIdleController_PreservesTransitionOrderUnderConcurrency(t *testing.T) {

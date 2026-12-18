@@ -556,13 +556,21 @@ func (r *Router) saveStateSnapshot() error {
 	r.stateLock.Lock()
 	defer r.stateLock.Unlock()
 
-	services := []*Service{}
-	r.withReadLock(func() error {
+	var data []byte
+	err := r.withReadLock(func() error {
+		services := []*Service{}
 		for _, service := range r.services.All() {
 			services = append(services, service)
 		}
-		return nil
+
+		var marshalErr error
+		data, marshalErr = json.Marshal(services)
+		return marshalErr
 	})
+	if err != nil {
+		slog.Error("Unable to encode state", "error", err, "path", r.statePath)
+		return err
+	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(r.statePath), ".kamal-proxy.state-*")
 	if err != nil {
@@ -570,7 +578,7 @@ func (r *Router) saveStateSnapshot() error {
 	}
 	tmpPath := tmp.Name()
 
-	err = json.NewEncoder(tmp).Encode(services)
+	_, err = tmp.Write(data)
 	closeErr := tmp.Close()
 	if err != nil {
 		_ = os.Remove(tmpPath)
