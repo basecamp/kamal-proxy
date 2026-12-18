@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -71,5 +72,27 @@ func TestPauseController_StoppingPausedRequestsFailsThemImmediately(t *testing.T
 	action, message := p.Wait()
 	assert.Equal(t, PauseWaitActionStopped, action)
 	assert.Equal(t, "Back in 15 mins!", message)
+	wg.Wait()
+}
+
+func TestPauseController_UnmarshalPausedStateCanResume(t *testing.T) {
+	original := NewPauseController()
+	require.NoError(t, original.Pause(time.Second))
+
+	raw, err := json.Marshal(original)
+	require.NoError(t, err)
+
+	var restored PauseController
+	require.NoError(t, json.Unmarshal(raw, &restored))
+	assert.Equal(t, PauseStatePaused, restored.GetState())
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		require.NoError(t, restored.Resume())
+	})
+
+	action, message := restored.Wait()
+	assert.Equal(t, PauseWaitActionProceed, action)
+	assert.Empty(t, message)
 	wg.Wait()
 }

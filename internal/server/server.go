@@ -95,6 +95,8 @@ func (s *Server) Stop() {
 		s.metricsListener.Close()
 	}
 
+	s.router.Close()
+
 	slog.Info("Server stopped")
 }
 
