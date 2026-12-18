@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -52,6 +53,7 @@ type Router struct {
 	statePath   string
 	services    *ServiceMap
 	serviceLock sync.RWMutex
+	stateLock   sync.Mutex
 	events      *EventHub
 }
 
@@ -461,6 +463,8 @@ func (r *Router) createOrUpdateService(name string, options ServiceOptions, targ
 
 func (r *Router) idleChangeHandler(name string) func(bool) {
 	return func(idle bool) {
+		_ = r.saveStateSnapshot()
+
 		eventType := EventServiceActive
 		if idle {
 			eventType = EventServiceIdle
@@ -549,6 +553,9 @@ func (r *Router) installLoadBalancer(name string, slot TargetSlot, lb *LoadBalan
 }
 
 func (r *Router) saveStateSnapshot() error {
+	r.stateLock.Lock()
+	defer r.stateLock.Unlock()
+
 	services := []*Service{}
 	r.withReadLock(func() error {
 		for _, service := range r.services.All() {
@@ -557,14 +564,28 @@ func (r *Router) saveStateSnapshot() error {
 		return nil
 	})
 
-	f, err := os.Create(r.statePath)
+	tmp, err := os.CreateTemp(filepath.Dir(r.statePath), ".kamal-proxy.state-*")
 	if err != nil {
 		return err
 	}
+	tmpPath := tmp.Name()
 
-	err = json.NewEncoder(f).Encode(services)
+	err = json.NewEncoder(tmp).Encode(services)
+	closeErr := tmp.Close()
 	if err != nil {
+		_ = os.Remove(tmpPath)
 		slog.Error("Unable to save state", "error", err, "path", r.statePath)
+		return err
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		slog.Error("Unable to close temporary state file", "error", closeErr, "path", r.statePath)
+		return closeErr
+	}
+
+	if err := os.Rename(tmpPath, r.statePath); err != nil {
+		_ = os.Remove(tmpPath)
+		slog.Error("Unable to replace state file", "error", err, "path", r.statePath)
 		return err
 	}
 

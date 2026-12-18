@@ -253,8 +253,8 @@ func (s *Service) UpdateOptions(options ServiceOptions, targetOptions TargetOpti
 }
 
 func (s *Service) SetIdleHandler(onIdleChange func(bool)) {
-	startTimer := s.pauseController.GetState() != PauseStateStopped
-	s.idleController.Configure(s.options.IdleTimeout, startTimer, onIdleChange)
+	suspended := s.pauseController.GetState() == PauseStateStopped
+	s.idleController.Configure(s.options.IdleTimeout, suspended, onIdleChange)
 }
 
 func (s *Service) Dispose() {
@@ -489,7 +489,7 @@ func (s *Service) Stop(drainTimeout time.Duration, message string) error {
 		return err
 	}
 
-	s.idleController.PauseTimer()
+	s.idleController.Suspend()
 	slog.Info("Service stopped", "service", s.name)
 
 	s.Drain(drainTimeout)
@@ -516,7 +516,7 @@ func (s *Service) Resume() error {
 		return err
 	}
 
-	s.idleController.Reset()
+	s.idleController.Resume()
 	slog.Info("Service resumed", "service", s.name)
 	return nil
 }

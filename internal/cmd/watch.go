@@ -85,7 +85,7 @@ func copyEventStream(ctx context.Context, stream io.Reader, out io.Writer) error
 	reader := bufio.NewReader(stream)
 	for {
 		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
+		if len(line) > 0 && line[len(line)-1] == '\n' {
 			if _, writeErr := out.Write(line); writeErr != nil {
 				return writeErr
 			}

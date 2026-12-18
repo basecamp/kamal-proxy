@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,7 +105,7 @@ func TestIdleController_JSONPersistence(t *testing.T) {
 	assert.True(t, restored.IsIdle())
 
 	restoredChanges := make(chan bool, 2)
-	restored.Configure(30*time.Millisecond, true, func(idle bool) {
+	restored.Configure(30*time.Millisecond, false, func(idle bool) {
 		restoredChanges <- idle
 	})
 	defer restored.Dispose()
@@ -113,4 +114,81 @@ func TestIdleController_JSONPersistence(t *testing.T) {
 	assert.False(t, <-restoredChanges)
 	restored.EndRequest()
 	assert.True(t, <-restoredChanges)
+}
+
+func TestIdleController_SuspendPreventsTimersOnDrainAndUpdate(t *testing.T) {
+	changes := make(chan bool, 2)
+	ic := NewIdleController(40*time.Millisecond, func(idle bool) {
+		changes <- idle
+	})
+	defer ic.Dispose()
+
+	require.True(t, ic.StartRequest())
+	ic.Suspend()
+	ic.EndRequest()
+	ic.UpdateTimeout(40 * time.Millisecond)
+
+	select {
+	case state := <-changes:
+		t.Fatalf("unexpected state change while suspended: %v", state)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	ic.Resume()
+
+	select {
+	case idle := <-changes:
+		assert.True(t, idle)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for idle after resume")
+	}
+}
+
+func TestIdleController_PreservesTransitionOrderUnderConcurrency(t *testing.T) {
+	idleStarted := make(chan struct{})
+	releaseIdle := make(chan struct{})
+	var firstIdleOnce sync.Once
+
+	var mu sync.Mutex
+	var observed []bool
+
+	ic := NewIdleController(20*time.Millisecond, func(idle bool) {
+		if idle {
+			firstIdleOnce.Do(func() {
+				close(idleStarted)
+				<-releaseIdle
+			})
+		}
+		mu.Lock()
+		observed = append(observed, idle)
+		mu.Unlock()
+	})
+	defer ic.Dispose()
+
+	select {
+	case <-idleStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for idle callback")
+	}
+
+	requestDone := make(chan struct{})
+	go func() {
+		defer close(requestDone)
+		require.True(t, ic.StartRequest())
+		ic.EndRequest()
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(releaseIdle)
+
+	select {
+	case <-requestDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for request to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, len(observed), 2)
+	assert.Equal(t, []bool{true, false}, observed[:2])
 }

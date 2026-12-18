@@ -8,13 +8,16 @@ import (
 
 type IdleController struct {
 	lock       sync.Mutex
+	notifyLock sync.Mutex
 	idle       bool
+	suspended  bool
 	timeout    time.Duration
 	inflight   int
 	timer      *time.Timer
 	generation uint64
 	disposed   bool
 	onChange   func(idle bool)
+	pending    []bool
 }
 
 func NewIdleController(timeout time.Duration, onChange func(idle bool)) *IdleController {
@@ -50,12 +53,14 @@ func (c *IdleController) StartRequest() bool {
 	c.stopTimerLocked()
 
 	becameActive := c.idle
-	c.idle = false
-	onChange := c.onChange
+	if becameActive {
+		c.idle = false
+		c.pending = append(c.pending, false)
+	}
 	c.lock.Unlock()
 
-	if becameActive && onChange != nil {
-		onChange(false)
+	if becameActive {
+		c.flushNotifications()
 	}
 
 	return true
@@ -66,7 +71,7 @@ func (c *IdleController) EndRequest() {
 	defer c.lock.Unlock()
 
 	c.inflight--
-	if c.inflight == 0 && !c.disposed && c.timeout > 0 && !c.idle {
+	if c.inflight == 0 && !c.disposed && !c.suspended && c.timeout > 0 && !c.idle {
 		c.startTimerLocked()
 	}
 }
@@ -79,16 +84,17 @@ func (c *IdleController) UpdateTimeout(timeout time.Duration) {
 	c.stopTimerLocked()
 	c.idle = false
 
-	if !c.disposed && c.timeout > 0 && c.inflight == 0 {
+	if !c.disposed && !c.suspended && c.timeout > 0 && c.inflight == 0 {
 		c.startTimerLocked()
 	}
 }
 
-func (c *IdleController) Configure(timeout time.Duration, startTimer bool, onChange func(idle bool)) {
+func (c *IdleController) Configure(timeout time.Duration, suspended bool, onChange func(idle bool)) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	c.timeout = timeout
+	c.suspended = suspended
 	c.onChange = onChange
 	c.stopTimerLocked()
 
@@ -97,15 +103,24 @@ func (c *IdleController) Configure(timeout time.Duration, startTimer bool, onCha
 		return
 	}
 
-	if startTimer && !c.disposed && !c.idle && c.inflight == 0 {
+	if !c.suspended && !c.disposed && !c.idle && c.inflight == 0 {
 		c.startTimerLocked()
 	}
 }
 
-func (c *IdleController) Reset() {
+func (c *IdleController) Suspend() {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	c.suspended = true
+	c.stopTimerLocked()
+}
+
+func (c *IdleController) Resume() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.suspended = false
 	if c.disposed || c.timeout <= 0 {
 		return
 	}
@@ -116,18 +131,12 @@ func (c *IdleController) Reset() {
 	}
 }
 
-func (c *IdleController) PauseTimer() {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	c.stopTimerLocked()
-}
-
 func (c *IdleController) Dispose() {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	c.disposed = true
+	c.pending = nil
 	c.stopTimerLocked()
 }
 
@@ -174,17 +183,37 @@ func (c *IdleController) stopTimerLocked() {
 
 func (c *IdleController) handleTimerExpired(gen uint64) {
 	c.lock.Lock()
-	if c.disposed || c.generation != gen || c.inflight > 0 || c.idle || c.timeout <= 0 {
+	if c.disposed || c.suspended || c.generation != gen || c.inflight > 0 || c.idle || c.timeout <= 0 {
 		c.lock.Unlock()
 		return
 	}
 
 	c.idle = true
 	c.timer = nil
-	onChange := c.onChange
+	c.pending = append(c.pending, true)
 	c.lock.Unlock()
 
-	if onChange != nil {
-		onChange(true)
+	c.flushNotifications()
+}
+
+func (c *IdleController) flushNotifications() {
+	c.notifyLock.Lock()
+	defer c.notifyLock.Unlock()
+
+	for {
+		c.lock.Lock()
+		if c.disposed || len(c.pending) == 0 {
+			c.pending = nil
+			c.lock.Unlock()
+			return
+		}
+		idle := c.pending[0]
+		c.pending = c.pending[1:]
+		onChange := c.onChange
+		c.lock.Unlock()
+
+		if onChange != nil {
+			onChange(idle)
+		}
 	}
 }

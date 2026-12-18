@@ -114,6 +114,23 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+func TestCopyEventStream_DiscardsTruncatedTrailingLine(t *testing.T) {
+	complete := `{"event":"service.idle","service":"app","time":"2026-12-18T10:00:00Z"}` + "\n"
+	truncated := `{"event":"service.active","serv`
+
+	var output bytes.Buffer
+	err := copyEventStream(context.Background(), strings.NewReader(complete+truncated), &output)
+	require.ErrorContains(t, err, "event stream closed by server")
+	assert.Equal(t, complete, output.String())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	output.Reset()
+	err = copyEventStream(ctx, strings.NewReader(complete+truncated), &output)
+	require.NoError(t, err)
+	assert.Equal(t, complete, output.String())
+}
+
 func TestDeployCommand_IdleTimeoutValidation(t *testing.T) {
 	t.Run("accepts positive idle timeout", func(t *testing.T) {
 		cmd := newDeployCommand()

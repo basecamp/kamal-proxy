@@ -139,26 +139,84 @@ func TestRouter_StoppedServiceDoesNotEmitActiveOrIdle(t *testing.T) {
 	require.NoError(t, err)
 	defer router.Events().Unsubscribe(sub)
 
+	requestStarted := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	_, slowTarget := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			close(requestStarted)
+			<-releaseRequest
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 	_, target := testBackend(t, "ok", http.StatusOK)
 
 	serviceOptions := defaultServiceOptions
-	serviceOptions.IdleTimeout = 60 * time.Millisecond
-	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
-
+	serviceOptions.IdleTimeout = 50 * time.Millisecond
+	require.NoError(t, router.DeployService("app", []string{slowTarget}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
-	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)
 
-	require.NoError(t, router.StopService("app", time.Second, "down"))
+	reqDone := make(chan int, 1)
+	go func() {
+		code, _ := sendGETRequest(router, "http://example.com/slow")
+		reqDone <- code
+	}()
+
+	<-requestStarted
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- router.StopService("app", time.Second, "down")
+	}()
+
+	close(releaseRequest)
+	assert.Equal(t, http.StatusOK, <-reqDone)
+	require.NoError(t, <-stopDone)
 	assert.Equal(t, EventServiceStopped, expectEvent(t, sub.Events()).Event)
 
 	status, _ := sendGETRequest(router, "http://example.com/hello")
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 
+	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
+
 	select {
 	case unexpected := <-sub.Events():
-		t.Fatalf("stopped service should not emit event on request, got %s", unexpected.Event)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("stopped service should not emit event, got %s", unexpected.Event)
+	case <-time.After(120 * time.Millisecond):
 	}
+
+	require.NoError(t, router.ResumeService("app"))
+	assert.Equal(t, EventServiceResumed, expectEvent(t, sub.Events()).Event)
+	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)
+}
+
+func TestRouter_RestoresIdleStateImmediatelyAfterIdleTransition(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	_, target := testBackend(t, "restored", http.StatusOK)
+
+	router := NewRouter(statePath)
+	sub, err := router.Events().Subscribe(EventFilter{Services: []string{"app"}})
+	require.NoError(t, err)
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.IdleTimeout = 50 * time.Millisecond
+	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
+	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)
+	router.Close()
+
+	restoredRouter := NewRouter(statePath)
+	defer restoredRouter.Close()
+	require.NoError(t, restoredRouter.RestoreLastSavedState())
+
+	restoredSub, err := restoredRouter.Events().Subscribe(EventFilter{Services: []string{"app"}})
+	require.NoError(t, err)
+	defer restoredRouter.Events().Unsubscribe(restoredSub)
+
+	status, body := sendGETRequest(restoredRouter, "http://example.com/")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "restored", body)
+	assert.Equal(t, EventServiceActive, expectEvent(t, restoredSub.Events()).Event)
 }
 
 func TestRouter_RestoresIdleStateAcrossRestart(t *testing.T) {
