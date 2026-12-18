@@ -90,7 +90,7 @@ func (p *PauseController) Pause(failAfter time.Duration) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	if p.State != PauseStatePaused {
+	if p.State != PauseStatePaused || p.pauseChannel == nil {
 		p.pauseChannel = make(chan bool)
 	}
 
@@ -145,8 +145,9 @@ func (p *PauseController) setState(newState PauseState, message string) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	if p.State != newState && p.State == PauseStatePaused {
+	if p.State != newState && p.State == PauseStatePaused && p.pauseChannel != nil {
 		close(p.pauseChannel)
+		p.pauseChannel = nil
 	}
 
 	p.StopMessage = message
