@@ -85,8 +85,21 @@ type DeployFailedData struct {
 	Error       string   `json:"error"`
 }
 
+type ServiceTargetsData struct {
+	Targets            []string `json:"targets,omitempty"`
+	ReadTargets        []string `json:"read_targets,omitempty"`
+	RolloutTargets     []string `json:"rollout_targets,omitempty"`
+	RolloutReadTargets []string `json:"rollout_read_targets,omitempty"`
+}
+
 type ServiceStoppedData struct {
+	ServiceTargetsData
 	Message string `json:"message,omitempty"`
+}
+
+type RolloutTargetsData struct {
+	Targets     []string `json:"targets,omitempty"`
+	ReadTargets []string `json:"read_targets,omitempty"`
 }
 
 type RolloutDeployedData struct {
@@ -101,6 +114,7 @@ type RolloutFailedData struct {
 }
 
 type RolloutUpdatedData struct {
+	RolloutTargetsData
 	Percentage int      `json:"percentage"`
 	Allowlist  []string `json:"allowlist,omitempty"`
 }

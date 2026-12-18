@@ -119,6 +119,29 @@ func TestEvent_JSONShape(t *testing.T) {
 			"time": "2026-12-18T10:00:00Z"
 		}`, string(raw))
 	})
+
+	t.Run("service stopped flattens targets and message", func(t *testing.T) {
+		targets := ServiceTargetsData{Targets: []string{"web:3000"}}
+		raw, err := json.Marshal(Event{
+			Event:   EventServiceStopped,
+			Service: "app",
+			Time:    ts,
+			Data: ServiceStoppedData{
+				ServiceTargetsData: targets,
+				Message:            "maintenance",
+			},
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{
+			"event": "service.stopped",
+			"service": "app",
+			"time": "2026-12-18T10:00:00Z",
+			"data": {
+				"targets": ["web:3000"],
+				"message": "maintenance"
+			}
+		}`, string(raw))
+	})
 }
 
 func TestParseEventType(t *testing.T) {

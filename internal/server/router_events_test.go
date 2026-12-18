@@ -45,36 +45,69 @@ func TestRouter_EmitsDeployAndLifecycleEvents(t *testing.T) {
 	assert.Equal(t, []string{target}, deployData.Targets)
 	assert.Equal(t, []string{"app.example.com"}, deployData.Hosts)
 
+	expectedRolloutTargets := RolloutTargetsData{Targets: []string{rolloutTarget}, ReadTargets: []string{}}
 	require.NoError(t, router.SetRolloutTargets("app", []string{rolloutTarget}, defaultEmptyReaders, defaultDeploymentOptions))
-	assert.Equal(t, EventRolloutDeployed, expectEvent(t, sub.Events()).Event)
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventRolloutDeployed, event.Event)
+	assert.Equal(t, RolloutDeployedData{Targets: []string{rolloutTarget}, ReadTargets: []string{}}, event.Data)
 
 	require.NoError(t, router.SetRolloutSplit("app", 25, []string{"user-1"}))
 	event = expectEvent(t, sub.Events())
 	assert.Equal(t, EventRolloutUpdated, event.Event)
-	assert.Equal(t, RolloutUpdatedData{Percentage: 25, Allowlist: []string{"user-1"}}, event.Data)
+	assert.Equal(t, RolloutUpdatedData{
+		RolloutTargetsData: expectedRolloutTargets,
+		Percentage:         25,
+		Allowlist:          []string{"user-1"},
+	}, event.Data)
 
 	require.NoError(t, router.EnableRollout("app"))
-	assert.Equal(t, EventRolloutEnabled, expectEvent(t, sub.Events()).Event)
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventRolloutEnabled, event.Event)
+	assert.Equal(t, expectedRolloutTargets, event.Data)
 
 	require.NoError(t, router.DisableRollout("app"))
-	assert.Equal(t, EventRolloutDisabled, expectEvent(t, sub.Events()).Event)
-
-	require.NoError(t, router.RemoveRolloutTargets("app", time.Second))
-	assert.Equal(t, EventRolloutRemoved, expectEvent(t, sub.Events()).Event)
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventRolloutDisabled, event.Event)
+	assert.Equal(t, expectedRolloutTargets, event.Data)
 
 	require.NoError(t, router.PauseService("app", time.Second, time.Second))
-	assert.Equal(t, EventServicePaused, expectEvent(t, sub.Events()).Event)
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventServicePaused, event.Event)
+	assert.Equal(t, ServiceTargetsData{
+		Targets:            []string{target},
+		ReadTargets:        []string{},
+		RolloutTargets:     []string{rolloutTarget},
+		RolloutReadTargets: []string{},
+	}, event.Data)
 
 	require.NoError(t, router.ResumeService("app"))
-	assert.Equal(t, EventServiceResumed, expectEvent(t, sub.Events()).Event)
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventServiceResumed, event.Event)
+	assert.Equal(t, ServiceTargetsData{
+		Targets:            []string{target},
+		ReadTargets:        []string{},
+		RolloutTargets:     []string{rolloutTarget},
+		RolloutReadTargets: []string{},
+	}, event.Data)
 
+	require.NoError(t, router.RemoveRolloutTargets("app", time.Second))
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventRolloutRemoved, event.Event)
+	assert.Equal(t, expectedRolloutTargets, event.Data)
+
+	expectedServiceTargets := ServiceTargetsData{Targets: []string{target}, ReadTargets: []string{}}
 	require.NoError(t, router.StopService("app", time.Second, "maintenance"))
 	event = expectEvent(t, sub.Events())
 	assert.Equal(t, EventServiceStopped, event.Event)
-	assert.Equal(t, ServiceStoppedData{Message: "maintenance"}, event.Data)
+	assert.Equal(t, ServiceStoppedData{
+		ServiceTargetsData: expectedServiceTargets,
+		Message:            "maintenance",
+	}, event.Data)
 
 	require.NoError(t, router.RemoveService("app"))
-	assert.Equal(t, EventServiceRemoved, expectEvent(t, sub.Events()).Event)
+	event = expectEvent(t, sub.Events())
+	assert.Equal(t, EventServiceRemoved, event.Event)
+	assert.Equal(t, expectedServiceTargets, event.Data)
 }
 
 func TestRouter_IdleWakePausedServiceFlow(t *testing.T) {
@@ -92,7 +125,9 @@ func TestRouter_IdleWakePausedServiceFlow(t *testing.T) {
 	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
-	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)
+	idleEvent := expectEvent(t, sub.Events())
+	assert.Equal(t, EventServiceIdle, idleEvent.Event)
+	assert.Equal(t, ServiceTargetsData{Targets: []string{target}, ReadTargets: []string{}}, idleEvent.Data)
 
 	require.NoError(t, router.PauseService("app", time.Second, 2*time.Second))
 	assert.Equal(t, EventServicePaused, expectEvent(t, sub.Events()).Event)
@@ -116,7 +151,9 @@ func TestRouter_IdleWakePausedServiceFlow(t *testing.T) {
 		respCh <- response{status: code, body: body}
 	}()
 
-	assert.Equal(t, EventServiceActive, expectEvent(t, sub.Events()).Event)
+	activeEvent := expectEvent(t, sub.Events())
+	assert.Equal(t, EventServiceActive, activeEvent.Event)
+	assert.Equal(t, ServiceTargetsData{Targets: []string{target}, ReadTargets: []string{}}, activeEvent.Data)
 
 	require.NoError(t, router.ResumeService("app"))
 	assert.Equal(t, EventServiceResumed, expectEvent(t, sub.Events()).Event)

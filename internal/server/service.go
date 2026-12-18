@@ -574,6 +574,27 @@ func (s *Service) Drain(timeout time.Duration) {
 	)
 }
 
+func (s *Service) targetsData() ServiceTargetsData {
+	active, rollout := s.loadBalancers()
+	targets, readers := targetNames(active)
+	rolloutTargets, rolloutReaders := targetNames(rollout)
+	return ServiceTargetsData{
+		Targets:            targets,
+		ReadTargets:        readers,
+		RolloutTargets:     rolloutTargets,
+		RolloutReadTargets: rolloutReaders,
+	}
+}
+
+func (s *Service) rolloutTargetsData() RolloutTargetsData {
+	_, rollout := s.loadBalancers()
+	targets, readers := targetNames(rollout)
+	return RolloutTargetsData{
+		Targets:     targets,
+		ReadTargets: readers,
+	}
+}
+
 func (s *Service) loadBalancers() (active, rollout *LoadBalancer) {
 	s.serviceLock.RLock()
 	defer s.serviceLock.RUnlock()

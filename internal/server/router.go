@@ -271,8 +271,9 @@ func (r *Router) SetRolloutSplit(name string, percent int, allowList []string) e
 		Event:   EventRolloutUpdated,
 		Service: name,
 		Data: RolloutUpdatedData{
-			Percentage: percent,
-			Allowlist:  slices.Clone(allowList),
+			RolloutTargetsData: service.rolloutTargetsData(),
+			Percentage:         percent,
+			Allowlist:          slices.Clone(allowList),
 		},
 	})
 	return nil
@@ -290,7 +291,7 @@ func (r *Router) EnableRollout(name string) error {
 		return err
 	}
 
-	r.events.Publish(Event{Event: EventRolloutEnabled, Service: name})
+	r.events.Publish(Event{Event: EventRolloutEnabled, Service: name, Data: service.rolloutTargetsData()})
 	return nil
 }
 
@@ -306,7 +307,7 @@ func (r *Router) DisableRollout(name string) error {
 		return err
 	}
 
-	r.events.Publish(Event{Event: EventRolloutDisabled, Service: name})
+	r.events.Publish(Event{Event: EventRolloutDisabled, Service: name, Data: service.rolloutTargetsData()})
 	return nil
 }
 
@@ -323,22 +324,32 @@ func (r *Router) RemoveRolloutTargets(name string, drainTimeout time.Duration) e
 
 	_ = r.saveStateSnapshot()
 
+	targets, readers := targetNames(removed)
 	removed.Dispose()
 	removed.DrainAll(drainTimeout)
 
-	r.events.Publish(Event{Event: EventRolloutRemoved, Service: name})
+	r.events.Publish(Event{
+		Event:   EventRolloutRemoved,
+		Service: name,
+		Data: RolloutTargetsData{
+			Targets:     targets,
+			ReadTargets: readers,
+		},
+	})
 	return nil
 }
 
 func (r *Router) RemoveService(name string) error {
 	defer r.saveStateSnapshot()
 
+	var data ServiceTargetsData
 	err := r.withWriteLock(func() error {
 		service := r.services.Get(name)
 		if service == nil {
 			return ErrorServiceNotFound
 		}
 
+		data = service.targetsData()
 		service.Dispose()
 		r.services.Remove(service.name)
 
@@ -348,7 +359,7 @@ func (r *Router) RemoveService(name string) error {
 		return err
 	}
 
-	r.events.Publish(Event{Event: EventServiceRemoved, Service: name})
+	r.events.Publish(Event{Event: EventServiceRemoved, Service: name, Data: data})
 	return nil
 }
 
@@ -364,7 +375,7 @@ func (r *Router) PauseService(name string, drainTimeout time.Duration, pauseTime
 		return err
 	}
 
-	r.events.Publish(Event{Event: EventServicePaused, Service: name})
+	r.events.Publish(Event{Event: EventServicePaused, Service: name, Data: service.targetsData()})
 	return nil
 }
 
@@ -380,11 +391,14 @@ func (r *Router) StopService(name string, drainTimeout time.Duration, message st
 		return err
 	}
 
-	var data any
-	if message != "" {
-		data = ServiceStoppedData{Message: message}
-	}
-	r.events.Publish(Event{Event: EventServiceStopped, Service: name, Data: data})
+	r.events.Publish(Event{
+		Event:   EventServiceStopped,
+		Service: name,
+		Data: ServiceStoppedData{
+			ServiceTargetsData: service.targetsData(),
+			Message:            message,
+		},
+	})
 	return nil
 }
 
@@ -400,7 +414,7 @@ func (r *Router) ResumeService(name string) error {
 		return err
 	}
 
-	r.events.Publish(Event{Event: EventServiceResumed, Service: name})
+	r.events.Publish(Event{Event: EventServiceResumed, Service: name, Data: service.targetsData()})
 	return nil
 }
 
@@ -465,11 +479,16 @@ func (r *Router) idleChangeHandler(name string) func(bool) {
 	return func(idle bool) {
 		_ = r.saveStateSnapshot()
 
+		var data any
+		if service := r.serviceForName(name); service != nil {
+			data = service.targetsData()
+		}
+
 		eventType := EventServiceActive
 		if idle {
 			eventType = EventServiceIdle
 		}
-		r.events.Publish(Event{Event: eventType, Service: name})
+		r.events.Publish(Event{Event: eventType, Service: name, Data: data})
 	}
 }
 
