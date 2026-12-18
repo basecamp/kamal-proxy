@@ -3,10 +3,12 @@ package server
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type IdleController struct {
+	enabled    atomic.Bool
 	lock       sync.Mutex
 	notifyLock sync.Mutex
 	idle       bool
@@ -27,12 +29,17 @@ func NewIdleController(timeout time.Duration, onChange func(idle bool)) *IdleCon
 	}
 
 	if timeout > 0 {
+		c.enabled.Store(true)
 		c.lock.Lock()
 		c.startTimerLocked()
 		c.lock.Unlock()
 	}
 
 	return c
+}
+
+func (c *IdleController) Enabled() bool {
+	return c.enabled.Load()
 }
 
 func (c *IdleController) IsIdle() bool {
@@ -51,18 +58,18 @@ func (c *IdleController) StartRequest() bool {
 }
 
 func (c *IdleController) StartRequestDeferred() (tracked bool, notify bool) {
+	if !c.enabled.Load() {
+		return false, false
+	}
+
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if c.disposed || c.suspended {
+	if c.timeout <= 0 || c.disposed || c.suspended {
 		return false, false
 	}
 
 	c.inflight++
-	if c.timeout <= 0 {
-		return true, false
-	}
-
 	c.stopTimerLocked()
 
 	becameActive := c.idle
@@ -93,6 +100,7 @@ func (c *IdleController) UpdateTimeout(timeout time.Duration, preserveIdle bool)
 	defer c.lock.Unlock()
 
 	c.timeout = timeout
+	c.enabled.Store(!c.disposed && timeout > 0)
 	c.stopTimerLocked()
 
 	if c.timeout <= 0 {
@@ -115,6 +123,7 @@ func (c *IdleController) Configure(timeout time.Duration, suspended, startIdle b
 	defer c.lock.Unlock()
 
 	c.timeout = timeout
+	c.enabled.Store(!c.disposed && timeout > 0)
 	c.suspended = suspended
 	c.onChange = onChange
 	c.stopTimerLocked()
@@ -176,6 +185,7 @@ func (c *IdleController) Dispose() {
 	defer c.lock.Unlock()
 
 	c.disposed = true
+	c.enabled.Store(false)
 	c.pending = nil
 	c.stopTimerLocked()
 }

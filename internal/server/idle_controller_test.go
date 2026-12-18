@@ -63,8 +63,8 @@ func TestIdleController_DisabledWhenZeroTimeout(t *testing.T) {
 	})
 	defer ic.Dispose()
 
-	require.True(t, ic.StartRequest())
-	ic.EndRequest()
+	assert.False(t, ic.Enabled())
+	assert.False(t, ic.StartRequest())
 	assert.False(t, ic.IsIdle())
 
 	select {
@@ -74,19 +74,22 @@ func TestIdleController_DisabledWhenZeroTimeout(t *testing.T) {
 	}
 }
 
-func TestIdleController_EnablingTimeoutWaitsForExistingInflightRequest(t *testing.T) {
+func TestIdleController_EnablingTimeoutTracksSubsequentRequests(t *testing.T) {
 	changes := make(chan bool, 2)
 	ic := NewIdleController(0, func(idle bool) {
 		changes <- idle
 	})
 	defer ic.Dispose()
 
-	require.True(t, ic.StartRequest())
+	assert.False(t, ic.Enabled())
 	ic.UpdateTimeout(40*time.Millisecond, false)
+	assert.True(t, ic.Enabled())
+
+	require.True(t, ic.StartRequest())
 
 	select {
 	case state := <-changes:
-		t.Fatalf("unexpected state change while prior request still in flight: %v", state)
+		t.Fatalf("unexpected state change while request in flight: %v", state)
 	case <-time.After(90 * time.Millisecond):
 	}
 
@@ -96,8 +99,11 @@ func TestIdleController_EnablingTimeoutWaitsForExistingInflightRequest(t *testin
 	case idle := <-changes:
 		assert.True(t, idle)
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for idle after prior request finished")
+		t.Fatal("timed out waiting for idle after request finished")
 	}
+
+	ic.UpdateTimeout(0, false)
+	assert.False(t, ic.Enabled())
 }
 
 func TestIdleController_StartRequestIgnoredWhileSuspended(t *testing.T) {

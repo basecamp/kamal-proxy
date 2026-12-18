@@ -707,26 +707,28 @@ func (s *Service) serviceRequestWithTarget(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	healthCheck, stopped, stopMessage, tracked, notify := s.admitRequest(r)
-	if healthCheck {
-		// When paused or stopped, return success for any health check
-		// requests from downstream services. Otherwise, they might consider
-		// us as unhealthy while in that state, and remove us from their
-		// pool.
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if stopped {
-		templateArguments := struct{ Message string }{stopMessage}
-		SetErrorResponse(w, r, http.StatusServiceUnavailable, templateArguments)
-		return
-	}
-
-	if tracked {
-		defer s.idleController.EndRequest()
-	}
-	if notify {
-		s.idleController.FlushNotifications()
+	if s.idleController.Enabled() {
+		healthCheck, stopped, stopMessage, tracked, notify := s.admitRequest(r)
+		if s.respondIfHealthCheckOrStopped(w, r, healthCheck, stopped, stopMessage) {
+			return
+		}
+		if tracked {
+			defer s.idleController.EndRequest()
+		}
+		if notify {
+			s.idleController.FlushNotifications()
+		}
+	} else {
+		state := s.pauseController.GetState()
+		healthCheck := state != PauseStateRunning && s.targetOptions.IsHealthCheckRequest(r)
+		stopped := state == PauseStateStopped
+		var stopMessage string
+		if stopped {
+			stopMessage = s.pauseController.GetStopMessage()
+		}
+		if s.respondIfHealthCheckOrStopped(w, r, healthCheck, stopped, stopMessage) {
+			return
+		}
 	}
 
 	if s.waitForPauseIfNeeded(w, r) {
@@ -737,6 +739,25 @@ func (s *Service) serviceRequestWithTarget(w http.ResponseWriter, r *http.Reques
 	if sendRequest != nil {
 		sendRequest()
 	}
+}
+
+func (s *Service) respondIfHealthCheckOrStopped(w http.ResponseWriter, r *http.Request, healthCheck, stopped bool, stopMessage string) bool {
+	if healthCheck {
+		// When paused or stopped, return success for any health check
+		// requests from downstream services. Otherwise, they might consider
+		// us as unhealthy while in that state, and remove us from their
+		// pool.
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+
+	if stopped {
+		templateArguments := struct{ Message string }{stopMessage}
+		SetErrorResponse(w, r, http.StatusServiceUnavailable, templateArguments)
+		return true
+	}
+
+	return false
 }
 
 func (s *Service) admitRequest(r *http.Request) (healthCheck bool, stopped bool, stopMessage string, tracked bool, notify bool) {
