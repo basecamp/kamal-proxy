@@ -142,7 +142,7 @@ func (r *Router) RestoreLastSavedState() error {
 	r.withWriteLock(func() error {
 		r.services = NewServiceMap()
 		for _, service := range services {
-			service.SetIdleHandler(r.idleChangeHandler(service.name))
+			service.SetIdleHandler(r.idleChangeHandler(service))
 			r.services.Set(service)
 		}
 
@@ -468,28 +468,45 @@ func (r *Router) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, e
 func (r *Router) createOrUpdateService(name string, options ServiceOptions, targetOptions TargetOptions) (*Service, error) {
 	service := r.services.Get(name)
 	if service == nil {
-		return newService(name, options, targetOptions, r.idleChangeHandler(name))
+		return newService(name, options, targetOptions, r.idleChangeHandler)
 	}
 
 	err := service.UpdateOptions(options, targetOptions)
 	return service, err
 }
 
-func (r *Router) idleChangeHandler(name string) func(bool) {
+func (r *Router) idleChangeHandler(service *Service) func(bool) {
 	return func(idle bool) {
+		if !r.isCurrentService(service) {
+			return
+		}
+
 		_ = r.saveStateSnapshot()
 
-		var data any
-		if service := r.serviceForName(name); service != nil {
-			data = service.targetsData()
+		r.serviceLock.RLock()
+		defer r.serviceLock.RUnlock()
+
+		if r.services.Get(service.name) != service {
+			return
 		}
 
 		eventType := EventServiceActive
 		if idle {
 			eventType = EventServiceIdle
 		}
-		r.events.Publish(Event{Event: eventType, Service: name, Data: data})
+		r.events.Publish(Event{
+			Event:   eventType,
+			Service: service.name,
+			Data:    service.targetsData(),
+		})
 	}
+}
+
+func (r *Router) isCurrentService(service *Service) bool {
+	r.serviceLock.RLock()
+	defer r.serviceLock.RUnlock()
+
+	return r.services.Get(service.name) == service
 }
 
 func (r *Router) publishDeployFailed(name string, targetURLs, readerURLs []string, err error) {

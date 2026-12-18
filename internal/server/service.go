@@ -217,7 +217,7 @@ type Service struct {
 	active        *LoadBalancer
 	rollout       *LoadBalancer
 	serviceLock   sync.RWMutex
-	lifecycleLock sync.Mutex
+	lifecycleLock sync.RWMutex
 
 	pauseController   *PauseController
 	rolloutController *RolloutController
@@ -231,17 +231,22 @@ func NewService(name string, options ServiceOptions, targetOptions TargetOptions
 	return newService(name, options, targetOptions, nil)
 }
 
-func newService(name string, options ServiceOptions, targetOptions TargetOptions, onIdleChange func(bool)) (*Service, error) {
+func newService(name string, options ServiceOptions, targetOptions TargetOptions, idleHandler func(*Service) func(bool)) (*Service, error) {
 	service := &Service{
 		name:            name,
 		pauseController: NewPauseController(),
-		idleController:  NewIdleController(0, onIdleChange),
 	}
+
+	var onIdleChange func(bool)
+	if idleHandler != nil {
+		onIdleChange = idleHandler(service)
+	}
+	service.idleController = NewIdleController(0, onIdleChange)
 
 	if err := service.initialize(options, targetOptions); err != nil {
 		return nil, err
 	}
-	service.idleController.UpdateTimeout(options.TrafficIdleTimeout)
+	service.idleController.UpdateTimeout(options.TrafficIdleTimeout, false)
 	return service, nil
 }
 
@@ -249,7 +254,10 @@ func (s *Service) UpdateOptions(options ServiceOptions, targetOptions TargetOpti
 	if err := s.initialize(options, targetOptions); err != nil {
 		return err
 	}
-	s.idleController.UpdateTimeout(options.TrafficIdleTimeout)
+	s.lifecycleLock.Lock()
+	preserveIdle := s.pauseController.GetState() == PauseStatePaused
+	s.idleController.UpdateTimeout(options.TrafficIdleTimeout, preserveIdle)
+	s.lifecycleLock.Unlock()
 	return nil
 }
 
@@ -257,8 +265,8 @@ func (s *Service) SetIdleHandler(onIdleChange func(bool)) {
 	s.lifecycleLock.Lock()
 	defer s.lifecycleLock.Unlock()
 
-	suspended := s.pauseController.GetState() == PauseStateStopped
-	s.idleController.Configure(s.options.TrafficIdleTimeout, suspended, onIdleChange)
+	state := s.pauseController.GetState()
+	s.idleController.Configure(s.options.TrafficIdleTimeout, state == PauseStateStopped, state == PauseStatePaused, onIdleChange)
 }
 
 func (s *Service) Dispose() {
@@ -699,12 +707,26 @@ func (s *Service) serviceRequestWithTarget(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if s.handleStoppedOrHealthCheckRequest(w, r) {
+	healthCheck, stopped, stopMessage, tracked, notify := s.admitRequest(r)
+	if healthCheck {
+		// When paused or stopped, return success for any health check
+		// requests from downstream services. Otherwise, they might consider
+		// us as unhealthy while in that state, and remove us from their
+		// pool.
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if stopped {
+		templateArguments := struct{ Message string }{stopMessage}
+		SetErrorResponse(w, r, http.StatusServiceUnavailable, templateArguments)
 		return
 	}
 
-	if s.idleController.StartRequest() {
+	if tracked {
 		defer s.idleController.EndRequest()
+	}
+	if notify {
+		s.idleController.FlushNotifications()
 	}
 
 	if s.waitForPauseIfNeeded(w, r) {
@@ -717,32 +739,29 @@ func (s *Service) serviceRequestWithTarget(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+func (s *Service) admitRequest(r *http.Request) (healthCheck bool, stopped bool, stopMessage string, tracked bool, notify bool) {
+	s.lifecycleLock.RLock()
+	defer s.lifecycleLock.RUnlock()
+
+	state := s.pauseController.GetState()
+	if state != PauseStateRunning && s.targetOptions.IsHealthCheckRequest(r) {
+		return true, false, "", false, false
+	}
+
+	if state == PauseStateStopped {
+		return false, true, s.pauseController.GetStopMessage(), false, false
+	}
+
+	tracked, notify = s.idleController.StartRequestDeferred()
+	return false, false, "", tracked, notify
+}
+
 func (s *Service) startLoadBalancerRequest(w http.ResponseWriter, r *http.Request) func() {
 	s.serviceLock.RLock()
 	defer s.serviceLock.RUnlock()
 
 	lb := s.loadBalancerForRequest(r)
 	return lb.StartRequest(w, r)
-}
-
-func (s *Service) handleStoppedOrHealthCheckRequest(w http.ResponseWriter, r *http.Request) bool {
-	state := s.pauseController.GetState()
-	if state != PauseStateRunning && s.targetOptions.IsHealthCheckRequest(r) {
-		// When paused or stopped, return success for any health check
-		// requests from downstream services. Otherwise, they might consider
-		// us as unhealthy while in that state, and remove us from their
-		// pool.
-		w.WriteHeader(http.StatusOK)
-		return true
-	}
-
-	if state == PauseStateStopped {
-		templateArguments := struct{ Message string }{s.pauseController.GetStopMessage()}
-		SetErrorResponse(w, r, http.StatusServiceUnavailable, templateArguments)
-		return true
-	}
-
-	return false
 }
 
 func (s *Service) waitForPauseIfNeeded(w http.ResponseWriter, r *http.Request) bool {

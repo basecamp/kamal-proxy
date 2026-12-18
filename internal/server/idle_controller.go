@@ -43,13 +43,26 @@ func (c *IdleController) IsIdle() bool {
 }
 
 func (c *IdleController) StartRequest() bool {
+	tracked, notify := c.StartRequestDeferred()
+	if notify {
+		c.FlushNotifications()
+	}
+	return tracked
+}
+
+func (c *IdleController) StartRequestDeferred() (tracked bool, notify bool) {
 	c.lock.Lock()
-	if c.timeout <= 0 || c.disposed {
-		c.lock.Unlock()
-		return false
+	defer c.lock.Unlock()
+
+	if c.disposed || c.suspended {
+		return false, false
 	}
 
 	c.inflight++
+	if c.timeout <= 0 {
+		return true, false
+	}
+
 	c.stopTimerLocked()
 
 	becameActive := c.idle
@@ -57,13 +70,12 @@ func (c *IdleController) StartRequest() bool {
 		c.idle = false
 		c.pending = append(c.pending, false)
 	}
-	c.lock.Unlock()
 
-	if becameActive {
-		c.flushNotifications()
-	}
+	return true, becameActive
+}
 
-	return true
+func (c *IdleController) FlushNotifications() {
+	c.flushNotifications()
 }
 
 func (c *IdleController) EndRequest() {
@@ -76,20 +88,29 @@ func (c *IdleController) EndRequest() {
 	}
 }
 
-func (c *IdleController) UpdateTimeout(timeout time.Duration) {
+func (c *IdleController) UpdateTimeout(timeout time.Duration, preserveIdle bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	c.timeout = timeout
 	c.stopTimerLocked()
-	c.idle = false
 
-	if !c.disposed && !c.suspended && c.timeout > 0 && c.inflight == 0 {
+	if c.timeout <= 0 {
+		c.idle = false
+		return
+	}
+
+	if preserveIdle && c.idle {
+		return
+	}
+
+	c.idle = false
+	if !c.disposed && !c.suspended && c.inflight == 0 {
 		c.startTimerLocked()
 	}
 }
 
-func (c *IdleController) Configure(timeout time.Duration, suspended bool, onChange func(idle bool)) {
+func (c *IdleController) Configure(timeout time.Duration, suspended, startIdle bool, onChange func(idle bool)) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -100,6 +121,11 @@ func (c *IdleController) Configure(timeout time.Duration, suspended bool, onChan
 
 	if c.timeout <= 0 {
 		c.idle = false
+		return
+	}
+
+	if startIdle {
+		c.idle = true
 		return
 	}
 

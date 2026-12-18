@@ -63,13 +63,60 @@ func TestIdleController_DisabledWhenZeroTimeout(t *testing.T) {
 	})
 	defer ic.Dispose()
 
-	assert.False(t, ic.StartRequest())
+	require.True(t, ic.StartRequest())
+	ic.EndRequest()
 	assert.False(t, ic.IsIdle())
 
 	select {
 	case state := <-changes:
 		t.Fatalf("unexpected state change: %v", state)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestIdleController_EnablingTimeoutWaitsForExistingInflightRequest(t *testing.T) {
+	changes := make(chan bool, 2)
+	ic := NewIdleController(0, func(idle bool) {
+		changes <- idle
+	})
+	defer ic.Dispose()
+
+	require.True(t, ic.StartRequest())
+	ic.UpdateTimeout(40*time.Millisecond, false)
+
+	select {
+	case state := <-changes:
+		t.Fatalf("unexpected state change while prior request still in flight: %v", state)
+	case <-time.After(90 * time.Millisecond):
+	}
+
+	ic.EndRequest()
+
+	select {
+	case idle := <-changes:
+		assert.True(t, idle)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for idle after prior request finished")
+	}
+}
+
+func TestIdleController_StartRequestIgnoredWhileSuspended(t *testing.T) {
+	changes := make(chan bool, 2)
+	ic := NewIdleController(30*time.Millisecond, func(idle bool) {
+		changes <- idle
+	})
+	defer ic.Dispose()
+
+	require.True(t, <-changes)
+	ic.Suspend()
+
+	assert.False(t, ic.StartRequest())
+	assert.True(t, ic.IsIdle())
+
+	select {
+	case state := <-changes:
+		t.Fatalf("suspended controller should not emit active, got %v", state)
+	case <-time.After(60 * time.Millisecond):
 	}
 }
 
@@ -105,7 +152,7 @@ func TestIdleController_JSONPersistence(t *testing.T) {
 	assert.True(t, restored.IsIdle())
 
 	restoredChanges := make(chan bool, 2)
-	restored.Configure(30*time.Millisecond, false, func(idle bool) {
+	restored.Configure(30*time.Millisecond, false, false, func(idle bool) {
 		restoredChanges <- idle
 	})
 	defer restored.Dispose()
@@ -152,7 +199,7 @@ func TestIdleController_SuspendPreventsTimersOnDrainAndUpdate(t *testing.T) {
 		defer ic.Dispose()
 
 		ic.Suspend()
-		ic.UpdateTimeout(40 * time.Millisecond)
+		ic.UpdateTimeout(40*time.Millisecond, false)
 
 		select {
 		case state := <-changes:
