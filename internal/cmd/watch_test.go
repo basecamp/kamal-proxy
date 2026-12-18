@@ -131,19 +131,19 @@ func TestCopyEventStream_DiscardsTruncatedTrailingLine(t *testing.T) {
 	assert.Equal(t, complete, output.String())
 }
 
-func TestDeployCommand_IdleTimeoutValidation(t *testing.T) {
-	t.Run("accepts positive idle timeout", func(t *testing.T) {
+func TestDeployCommand_TrafficIdleTimeoutValidation(t *testing.T) {
+	t.Run("accepts positive traffic idle timeout", func(t *testing.T) {
 		cmd := newDeployCommand()
-		require.NoError(t, cmd.cmd.ParseFlags([]string{"--target", "web:3000", "--idle-timeout", "5m"}))
+		require.NoError(t, cmd.cmd.ParseFlags([]string{"--target", "web:3000", "--traffic-idle-timeout", "5m"}))
 		require.NoError(t, cmd.preRun(cmd.cmd, []string{"app"}))
-		assert.Equal(t, 5*time.Minute, cmd.args.ServiceOptions.IdleTimeout)
+		assert.Equal(t, 5*time.Minute, cmd.args.ServiceOptions.TrafficIdleTimeout)
 	})
 
-	t.Run("rejects negative idle timeout", func(t *testing.T) {
+	t.Run("rejects negative traffic idle timeout", func(t *testing.T) {
 		cmd := newDeployCommand()
-		require.NoError(t, cmd.cmd.ParseFlags([]string{"--target", "web:3000", "--idle-timeout", "-1s"}))
+		require.NoError(t, cmd.cmd.ParseFlags([]string{"--target", "web:3000", "--traffic-idle-timeout", "-1s"}))
 		err := cmd.preRun(cmd.cmd, []string{"app"})
-		require.ErrorContains(t, err, "idle timeout cannot be negative")
+		require.ErrorContains(t, err, "traffic idle timeout cannot be negative")
 		require.ErrorIs(t, err, server.ErrServiceOptionsInvalid)
 	})
 }

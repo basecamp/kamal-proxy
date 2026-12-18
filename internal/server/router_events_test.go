@@ -121,7 +121,7 @@ func TestRouter_IdleWakePausedServiceFlow(t *testing.T) {
 	_, target := testBackend(t, "awake", http.StatusOK)
 
 	serviceOptions := defaultServiceOptions
-	serviceOptions.IdleTimeout = 60 * time.Millisecond
+	serviceOptions.TrafficIdleTimeout = 60 * time.Millisecond
 	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
@@ -189,7 +189,7 @@ func TestRouter_StoppedServiceDoesNotEmitActiveOrIdle(t *testing.T) {
 	_, target := testBackend(t, "ok", http.StatusOK)
 
 	serviceOptions := defaultServiceOptions
-	serviceOptions.IdleTimeout = 50 * time.Millisecond
+	serviceOptions.TrafficIdleTimeout = 50 * time.Millisecond
 	require.NoError(t, router.DeployService("app", []string{slowTarget}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
 
@@ -255,7 +255,7 @@ func TestRouter_ConcurrentIdleLifecycleAndRedeploy(t *testing.T) {
 		_, target2 := testBackend(t, "two", http.StatusOK)
 
 		serviceOptions := defaultServiceOptions
-		serviceOptions.IdleTimeout = 5 * time.Millisecond
+		serviceOptions.TrafficIdleTimeout = 5 * time.Millisecond
 		require.NoError(t, router.DeployService("app", []string{target1}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 
 		var wg sync.WaitGroup
@@ -263,9 +263,9 @@ func TestRouter_ConcurrentIdleLifecycleAndRedeploy(t *testing.T) {
 			for i := range 20 {
 				opts := serviceOptions
 				if i%2 == 0 {
-					opts.IdleTimeout = 5 * time.Millisecond
+					opts.TrafficIdleTimeout = 5 * time.Millisecond
 				} else {
-					opts.IdleTimeout = 8 * time.Millisecond
+					opts.TrafficIdleTimeout = 8 * time.Millisecond
 				}
 				_ = router.DeployService("app", []string{target2}, defaultEmptyReaders, opts, defaultTargetOptions, defaultDeploymentOptions)
 			}
@@ -307,7 +307,7 @@ func TestRouter_ConcurrentIdleLifecycleAndRedeploy(t *testing.T) {
 		_, target := testBackend(t, "ok", http.StatusOK)
 
 		serviceOptions := defaultServiceOptions
-		serviceOptions.IdleTimeout = 5 * time.Millisecond
+		serviceOptions.TrafficIdleTimeout = 5 * time.Millisecond
 		require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 
 		var wg sync.WaitGroup
@@ -356,7 +356,7 @@ func TestRouter_RestoresIdleStateImmediatelyAfterIdleTransition(t *testing.T) {
 	require.NoError(t, err)
 
 	serviceOptions := defaultServiceOptions
-	serviceOptions.IdleTimeout = 50 * time.Millisecond
+	serviceOptions.TrafficIdleTimeout = 50 * time.Millisecond
 	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
 	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)
@@ -385,7 +385,7 @@ func TestRouter_RestoresIdleStateAcrossRestart(t *testing.T) {
 	require.NoError(t, err)
 
 	serviceOptions := defaultServiceOptions
-	serviceOptions.IdleTimeout = 50 * time.Millisecond
+	serviceOptions.TrafficIdleTimeout = 50 * time.Millisecond
 	require.NoError(t, router.DeployService("app", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 	assert.Equal(t, EventDeploySucceeded, expectEvent(t, sub.Events()).Event)
 	assert.Equal(t, EventServiceIdle, expectEvent(t, sub.Events()).Event)

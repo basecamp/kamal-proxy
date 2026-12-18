@@ -117,7 +117,7 @@ type ServiceOptions struct {
 	ReadTargetsAcceptWebsockets bool          `json:"read_targets_accept_websockets"`
 	ExcludeMetricsPaths         []string      `json:"exclude_metrics_paths"`
 	ClientIPHeader              string        `json:"client_ip_header"`
-	IdleTimeout                 time.Duration `json:"idle_timeout"`
+	TrafficIdleTimeout          time.Duration `json:"traffic_idle_timeout"`
 }
 
 func (so *ServiceOptions) ShouldExcludeMetrics(r *http.Request) bool {
@@ -173,8 +173,8 @@ func (so ServiceOptions) Validate() error {
 		}
 	}
 
-	if so.IdleTimeout < 0 {
-		return fmt.Errorf("%w: idle timeout cannot be negative", ErrServiceOptionsInvalid)
+	if so.TrafficIdleTimeout < 0 {
+		return fmt.Errorf("%w: traffic idle timeout cannot be negative", ErrServiceOptionsInvalid)
 	}
 
 	return nil
@@ -241,7 +241,7 @@ func newService(name string, options ServiceOptions, targetOptions TargetOptions
 	if err := service.initialize(options, targetOptions); err != nil {
 		return nil, err
 	}
-	service.idleController.UpdateTimeout(options.IdleTimeout)
+	service.idleController.UpdateTimeout(options.TrafficIdleTimeout)
 	return service, nil
 }
 
@@ -249,7 +249,7 @@ func (s *Service) UpdateOptions(options ServiceOptions, targetOptions TargetOpti
 	if err := s.initialize(options, targetOptions); err != nil {
 		return err
 	}
-	s.idleController.UpdateTimeout(options.IdleTimeout)
+	s.idleController.UpdateTimeout(options.TrafficIdleTimeout)
 	return nil
 }
 
@@ -258,7 +258,7 @@ func (s *Service) SetIdleHandler(onIdleChange func(bool)) {
 	defer s.lifecycleLock.Unlock()
 
 	suspended := s.pauseController.GetState() == PauseStateStopped
-	s.idleController.Configure(s.options.IdleTimeout, suspended, onIdleChange)
+	s.idleController.Configure(s.options.TrafficIdleTimeout, suspended, onIdleChange)
 }
 
 func (s *Service) Dispose() {
