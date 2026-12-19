@@ -70,6 +70,7 @@ func (h *RequestBodyTimeoutMiddleware) ServeHTTP(w http.ResponseWriter, r *http.
 	}
 
 	r.Body = body
+	defer body.finish()
 	h.next.ServeHTTP(w, r)
 }
 
@@ -78,6 +79,12 @@ type deadlineBody struct {
 	controller        *http.ResponseController
 	timeout           time.Duration
 	armedBetweenReads bool
+
+	// The body may still be read after the handler returns, for example by a
+	// Transport writing it upstream. The ResponseWriter is no longer valid by
+	// then (HTTP/2 panics if its deadline is set), so stop touching it.
+	mu       sync.Mutex
+	finished bool
 
 	reading  atomic.Bool
 	timedOut atomic.Bool
@@ -118,7 +125,7 @@ func (b *deadlineBody) TimedOut() bool {
 }
 
 func (b *deadlineBody) arm() {
-	err := b.controller.SetReadDeadline(time.Now().Add(b.timeout))
+	err := b.setReadDeadline(time.Now().Add(b.timeout))
 	if err != nil {
 		warnDeadlinesUnsupported.Do(func() {
 			slog.Warn("Request body timeout cannot be enforced", "error", err)
@@ -127,7 +134,24 @@ func (b *deadlineBody) arm() {
 }
 
 func (b *deadlineBody) clear() {
-	_ = b.controller.SetReadDeadline(time.Time{})
+	_ = b.setReadDeadline(time.Time{})
+}
+
+func (b *deadlineBody) setReadDeadline(deadline time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.finished {
+		return nil
+	}
+	return b.controller.SetReadDeadline(deadline)
+}
+
+func (b *deadlineBody) finish() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.finished = true
 }
 
 func requestBodyTimedOut(r *http.Request) bool {

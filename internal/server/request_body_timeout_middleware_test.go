@@ -179,6 +179,35 @@ func TestRequestBodyTimeoutMiddleware_HTTP2ArmsOnlyDuringReads(t *testing.T) {
 	}
 }
 
+func TestRequestBodyTimeoutMiddleware_HTTP2LeavesWriterAloneAfterHandlerReturns(t *testing.T) {
+	recorder := newDeadlineRecorder()
+	release := make(chan struct{})
+	reader := &blockingReader{release: release, err: io.EOF, started: make(chan struct{})}
+	readDone := make(chan struct{})
+
+	var body io.Reader
+	handler := WithRequestBodyTimeoutMiddleware(time.Second, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = r.Body
+		go func() {
+			defer close(readDone)
+			_, _ = body.Read(make([]byte, 1))
+		}()
+		<-reader.started
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/", reader)
+	req.ProtoMajor = 2
+	req.ProtoMinor = 0
+	handler.ServeHTTP(recorder, req)
+	deadlinesAtHandlerEnd := len(recorder.deadlines)
+
+	close(release)
+	<-readDone
+	_, _ = body.Read(make([]byte, 1))
+
+	assert.Len(t, recorder.deadlines, deadlinesAtHandlerEnd)
+}
+
 func TestRequestBodyTimeoutMiddleware_ReachesWriterThroughLoggerResponseWriter(t *testing.T) {
 	recorder := newDeadlineRecorder()
 
