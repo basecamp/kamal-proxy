@@ -179,6 +179,83 @@ func TestRequestBodyTimeoutMiddleware_HTTP2ArmsOnlyDuringReads(t *testing.T) {
 	}
 }
 
+func TestRequestBodyTimeoutMiddleware_HTTP2LeavesWriterAloneAfterHandlerReturns(t *testing.T) {
+	recorder := newDeadlineRecorder()
+	release := make(chan struct{})
+	reader := &blockingReader{release: release, err: io.EOF, started: make(chan struct{})}
+	readDone := make(chan struct{})
+
+	var body io.Reader
+	handler := WithRequestBodyTimeoutMiddleware(time.Second, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = r.Body
+		go func() {
+			defer close(readDone)
+			_, _ = body.Read(make([]byte, 1))
+		}()
+		<-reader.started
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/", reader)
+	req.ProtoMajor = 2
+	req.ProtoMinor = 0
+	handler.ServeHTTP(recorder, req)
+	deadlinesAtHandlerEnd := len(recorder.deadlines)
+
+	close(release)
+	<-readDone
+	_, _ = body.Read(make([]byte, 1))
+
+	assert.Len(t, recorder.deadlines, deadlinesAtHandlerEnd)
+}
+
+func TestRequestBodyTimeoutMiddleware_HTTP2HandlerWaitsForInFlightDeadlineCall(t *testing.T) {
+	writer := &blockingDeadlineWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	reader := &blockingReader{release: make(chan struct{}), err: io.EOF, started: make(chan struct{})}
+
+	handler := WithRequestBodyTimeoutMiddleware(time.Second, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go func() { _, _ = r.Body.Read(make([]byte, 1)) }()
+		<-writer.entered
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/", reader)
+	req.ProtoMajor = 2
+	req.ProtoMinor = 0
+
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		handler.ServeHTTP(writer, req)
+	}()
+
+	select {
+	case <-served:
+		t.Fatal("ServeHTTP returned while a SetReadDeadline call was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(writer.release)
+	<-served
+}
+
+type blockingDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingDeadlineWriter) SetReadDeadline(time.Time) error {
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return nil
+}
+
 func TestRequestBodyTimeoutMiddleware_ReachesWriterThroughLoggerResponseWriter(t *testing.T) {
 	recorder := newDeadlineRecorder()
 
