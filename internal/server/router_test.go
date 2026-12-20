@@ -1108,6 +1108,49 @@ func TestRouter_RestoreLastSavedState_SkipsServicesThatCannotBeRestored(t *testi
 	assert.Equal(t, "second", body)
 }
 
+func TestRouter_RestoreLastSavedState_SkipsPathServicesWhoseRootCannotBeRestored(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, app := testBackend(t, "app", http.StatusOK)
+	_, api := testBackend(t, "api", http.StatusOK)
+
+	router := NewRouter(statePath)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"app.example.com"}
+	require.NoError(t, router.DeployService("app", []string{app}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	serviceOptions.PathPrefixes = []string{"/api"}
+	require.NoError(t, router.DeployService("api", []string{api}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	// Save the host as HTTPS, with the root service's certificate now missing
+	data, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	var saved []map[string]any
+	require.NoError(t, json.Unmarshal(data, &saved))
+	for _, service := range saved {
+		options := service["options"].(map[string]any)
+		options["tls_enabled"] = true
+		options["tls_redirect"] = true
+		if service["name"] == "app" {
+			options["tls_certificate_path"] = filepath.Join(t.TempDir(), "missing-cert.pem")
+			options["tls_private_key_path"] = filepath.Join(t.TempDir(), "missing-key.pem")
+		}
+	}
+	data, err = json.Marshal(saved)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(statePath, data, 0600))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	// Without its root, the path service would lose its HTTPS settings and
+	// serve plain HTTP, so it isn't restored either
+	assert.Nil(t, router.services.Get("app"))
+	assert.Nil(t, router.services.Get("api"))
+
+	statusCode, _ := sendGETRequest(router, "http://app.example.com/api")
+	assert.Equal(t, http.StatusNotFound, statusCode)
+}
+
 func TestRouter_RestoreLastSavedState_TLSOnDemandURL(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 
