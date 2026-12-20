@@ -641,8 +641,7 @@ func (r *Router) serviceForRequest(req *http.Request) (*Service, string, TLSPoli
 	r.serviceLock.RLock()
 	defer r.serviceLock.RUnlock()
 
-	service, prefix := r.services.ServiceForRequest(req)
-	return service, prefix, r.services.TLSPolicyForHost(requestHost(req))
+	return r.services.RouteForRequest(req)
 }
 
 func (r *Router) serviceForHost(host string) *Service {

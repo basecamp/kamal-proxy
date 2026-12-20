@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"encoding/gob"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -254,6 +256,129 @@ func TestRouter_CanonicalHostRedirectWithTLS(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusMovedPermanently, w.Result().StatusCode)
+}
+
+func TestRouter_LookupsWaitForDeploymentToComplete(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	oldOptions := normalizedServiceOptions(ServiceOptions{Hosts: []string{"first.example.com"}, PathPrefixes: []string{"/api"}, StripPrefix: true})
+	newOptions := normalizedServiceOptions(ServiceOptions{Hosts: []string{"second.example.com"}, PathPrefixes: []string{"/shop"}, StripPrefix: false})
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, oldOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	lb, err := router.createLoadBalancer([]string{target}, defaultEmptyReaders, newOptions, defaultTargetOptions, defaultDeploymentOptions)
+	require.NoError(t, err)
+
+	type lookup struct {
+		service *Service
+		prefix  string
+	}
+	oldRoute := make(chan lookup, 1)
+
+	replaced, err := router.installLoadBalancer("service1", TargetSlotActive, lb, newOptions, func() (*Service, error) {
+		service, err := router.createOrUpdateService("service1", newOptions, defaultTargetOptions)
+
+		// The service has its new options, but its new routes are not in place
+		// yet. A lookup must not be able to see one without the other.
+		go func() {
+			service, prefix, _ := router.serviceForRequest(httptest.NewRequest(http.MethodGet, "http://first.example.com/api", nil))
+			oldRoute <- lookup{service, prefix}
+		}()
+
+		select {
+		case <-oldRoute:
+			t.Error("lookup completed part way through a deployment")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		return service, err
+	})
+	require.NoError(t, err)
+	replaced.Dispose()
+
+	select {
+	case result := <-oldRoute:
+		assert.Nil(t, result.service)
+		assert.Empty(t, result.prefix)
+	case <-time.After(5 * time.Second):
+		t.Fatal("lookup did not complete")
+	}
+
+	service, prefix, _ := router.serviceForRequest(httptest.NewRequest(http.MethodGet, "http://second.example.com/shop", nil))
+	require.NotNil(t, service)
+	assert.Equal(t, "/shop", prefix)
+	assert.False(t, service.options.StripPrefix)
+}
+
+func TestRouter_ConcurrentLookupsDuringDeployAndRemove(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "ok", http.StatusOK)
+	certPath, keyPath := prepareTestCertificateFiles(t)
+
+	options := defaultServiceOptions
+	options.Hosts = []string{"*.example.com"}
+	options.TLSEnabled = true
+	options.TLSRedirect = false
+	options.TLSPolicy = TLSPolicyTLS13
+	options.TLSCertificatePath = certPath
+	options.TLSPrivateKeyPath = keyPath
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		close(done)
+		wg.Wait()
+	})
+
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+
+				req := httptest.NewRequest(http.MethodGet, "http://customer-with-a-long-account-name.example.com/", nil)
+				service, prefix, policy := router.serviceForRequest(req)
+				if service != nil {
+					assert.Equal(t, "service1", service.name)
+					assert.Equal(t, rootPath, prefix)
+					assert.Equal(t, TLSPolicyTLS13, policy)
+				} else {
+					assert.Empty(t, prefix)
+					assert.Equal(t, DefaultTLSPolicy, policy)
+				}
+
+				cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "customer-with-a-long-account-name.example.com"})
+				if err != nil {
+					assert.ErrorIs(t, err, ErrorUnknownServerName)
+				} else {
+					assert.NotNil(t, cert)
+				}
+			}
+		})
+	}
+
+	for range 20 {
+		require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, options, defaultTargetOptions, defaultDeploymentOptions))
+		require.NoError(t, router.RemoveService("service1"))
+	}
+}
+
+func TestRouter_CanonicalHostRedirectKeepsPort(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	options := defaultServiceOptions
+	options.CanonicalHost = "shop.example.com:8443"
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, options, defaultTargetOptions, defaultDeploymentOptions))
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://alias.example.com/products", nil))
+
+	assert.Equal(t, http.StatusMovedPermanently, w.Code)
+	assert.Equal(t, "http://shop.example.com:8443/products", w.Header().Get("Location"))
 }
 
 func TestRouter_DeploymentsWithErrorsDoNotUpdateService(t *testing.T) {
@@ -1102,7 +1227,106 @@ func TestRouter_RestoreLastSavedState_TLSOnDemandURL(t *testing.T) {
 	assert.Error(t, manager.HostPolicy(context.Background(), "denied.example.com"))
 }
 
+func TestRouter_ServiceForRequestDoesNotAllocate(t *testing.T) {
+	router := testRoutingTable()
+
+	for _, tc := range routingTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.request(t, router)
+
+			assert.Zero(t, testing.AllocsPerRun(1000, func() {
+				router.serviceForRequest(req)
+			}))
+		})
+	}
+}
+
+func BenchmarkRouter_ServiceForRequest(b *testing.B) {
+	router := testRoutingTable()
+
+	for _, tc := range routingTestCases {
+		b.Run(tc.name, func(b *testing.B) {
+			req := tc.request(b, router)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				router.serviceForRequest(req)
+			}
+		})
+	}
+}
+
+func BenchmarkRouter_ServiceForRequestParallel(b *testing.B) {
+	router := testRoutingTable()
+	req := routingTestCases[len(routingTestCases)-1].request(b, router)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			router.serviceForRequest(req)
+		}
+	})
+}
+
 // Helpers
+
+type routingTestCase struct {
+	name    string
+	host    string
+	path    string
+	service string
+	prefix  string
+	policy  TLSPolicy
+}
+
+var routingTestCases = []routingTestCase{
+	{"exact host", "customer-500.example.net", "/projects", "custom-domains", "/", TLSPolicyTLS12},
+	{"exact host with port", "customer-500.example.net:8443", "/projects", "custom-domains", "/", TLSPolicyTLS12},
+	{"default host", "unknown.example.org", "/projects", "default", "/", TLSPolicyTLS12},
+	{"short wildcard", "acme.example.com", "/projects", "short-wildcard", "/", TLSPolicyTLS13},
+	{"long wildcard", "acme.customers.production.example-company.com", "/projects", "long-wildcard", "/", TLSPolicyTLS13},
+	{"long wildcard, nested path", "acme.customers.production.example-company.com", "/api/v1/organizations/acme/projects", "long-wildcard-api-v1", "/api/v1", TLSPolicyTLS13},
+	{"long wildcard, trailing slash", "acme.customers.production.example-company.com", "/api/v1/organizations/acme/projects/", "long-wildcard-api-v1", "/api/v1", TLSPolicyTLS13},
+	{"long wildcard, root fallback", "acme.customers.production.example-company.com", "/organizations/acme/projects/roadmap", "long-wildcard", "/", TLSPolicyTLS13},
+}
+
+// request returns a request for the test case, having first checked that the
+// router resolves it as expected.
+func (tc routingTestCase) request(tb testing.TB, router *Router) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+tc.path, nil)
+
+	service, prefix, policy := router.serviceForRequest(req)
+	require.NotNil(tb, service)
+	require.Equal(tb, tc.service, service.name)
+	require.Equal(tb, tc.prefix, prefix)
+	require.Equal(tb, tc.policy, policy)
+
+	return req
+}
+
+// testRoutingTable returns a router with the services that routingTestCases
+// refer to. The services have no targets, so are only suitable for lookups.
+func testRoutingTable() *Router {
+	customDomains := make([]string, 1000)
+	for i := range customDomains {
+		customDomains[i] = fmt.Sprintf("customer-%d.example.net", i)
+	}
+	longWildcard := []string{"*.customers.production.example-company.com"}
+
+	router := NewRouter("")
+	for name, options := range map[string]ServiceOptions{
+		"default":              {},
+		"custom-domains":       {Hosts: customDomains},
+		"short-wildcard":       {Hosts: []string{"*.example.com"}, TLSPolicy: TLSPolicyTLS13},
+		"long-wildcard":        {Hosts: longWildcard, TLSPolicy: TLSPolicyTLS13},
+		"long-wildcard-api":    {Hosts: longWildcard, PathPrefixes: []string{"/api"}},
+		"long-wildcard-api-v1": {Hosts: longWildcard, PathPrefixes: []string{"/api/v1"}},
+	} {
+		router.services.Set(&Service{name: name, options: normalizedServiceOptions(options)})
+	}
+	return router
+}
 
 func testRouter(t *testing.T) *Router {
 	statePath := filepath.Join(t.TempDir(), "state.json")
