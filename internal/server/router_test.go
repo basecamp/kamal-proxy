@@ -1067,6 +1067,90 @@ func TestRouter_RestoreLastSavedState(t *testing.T) {
 	assert.Equal(t, "third", body)
 }
 
+func TestRouter_RestoreLastSavedState_SkipsServicesThatCannotBeRestored(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, second := testBackend(t, "second", http.StatusOK)
+
+	router := NewRouter(statePath)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"first.example.com"}
+	require.NoError(t, router.DeployService("first", []string{first}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	serviceOptions.Hosts = []string{"second.example.com"}
+	require.NoError(t, router.DeployService("second", []string{second}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	// Point the first service at a certificate that no longer exists
+	data, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	var saved []map[string]any
+	require.NoError(t, json.Unmarshal(data, &saved))
+	for _, service := range saved {
+		if service["name"] == "first" {
+			options := service["options"].(map[string]any)
+			options["tls_enabled"] = true
+			options["tls_certificate_path"] = filepath.Join(t.TempDir(), "missing-cert.pem")
+			options["tls_private_key_path"] = filepath.Join(t.TempDir(), "missing-key.pem")
+		}
+	}
+	data, err = json.Marshal(saved)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(statePath, data, 0600))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	assert.Nil(t, router.services.Get("first"))
+	require.NotNil(t, router.services.Get("second"))
+
+	statusCode, body := sendGETRequest(router, "http://second.example.com/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "second", body)
+}
+
+func TestRouter_RestoreLastSavedState_SkipsPathServicesWhoseRootCannotBeRestored(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, app := testBackend(t, "app", http.StatusOK)
+	_, api := testBackend(t, "api", http.StatusOK)
+
+	router := NewRouter(statePath)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"app.example.com"}
+	require.NoError(t, router.DeployService("app", []string{app}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	serviceOptions.PathPrefixes = []string{"/api"}
+	require.NoError(t, router.DeployService("api", []string{api}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	// Save the host as HTTPS, with the root service's certificate now missing
+	data, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	var saved []map[string]any
+	require.NoError(t, json.Unmarshal(data, &saved))
+	for _, service := range saved {
+		options := service["options"].(map[string]any)
+		options["tls_enabled"] = true
+		options["tls_redirect"] = true
+		if service["name"] == "app" {
+			options["tls_certificate_path"] = filepath.Join(t.TempDir(), "missing-cert.pem")
+			options["tls_private_key_path"] = filepath.Join(t.TempDir(), "missing-key.pem")
+		}
+	}
+	data, err = json.Marshal(saved)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(statePath, data, 0600))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	// Without its root, the path service would lose its HTTPS settings and
+	// serve plain HTTP, so it isn't restored either
+	assert.Nil(t, router.services.Get("app"))
+	assert.Nil(t, router.services.Get("api"))
+
+	statusCode, _ := sendGETRequest(router, "http://app.example.com/api")
+	assert.Equal(t, http.StatusNotFound, statusCode)
+}
+
 func TestRouter_RestoreLastSavedState_TLSOnDemandURL(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 

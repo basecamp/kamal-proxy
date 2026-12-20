@@ -132,12 +132,43 @@ func (r *Router) RestoreLastSavedState() error {
 	}
 	defer f.Close()
 
-	var services []*Service
-	err = json.NewDecoder(f).Decode(&services)
+	var savedServices []json.RawMessage
+	err = json.NewDecoder(f).Decode(&savedServices)
 	if err != nil {
 		slog.Error("Failed to decode saved state", "path", r.statePath, "error", err)
 		return err
 	}
+
+	// Restore each service on its own, so one that can't be restored (for
+	// example, because its TLS certificate can't be read) doesn't take every
+	// other service on the host down with it.
+	services := make([]*Service, 0, len(savedServices))
+	failedRootHosts := map[string]bool{}
+	for _, data := range savedServices {
+		var service *Service
+		if err := json.Unmarshal(data, &service); err != nil {
+			saved := decodeSavedService(data)
+			slog.Error("Failed to restore service from saved state", "path", r.statePath, "service", saved.name, "error", err)
+			if saved.servesRootPath {
+				for _, host := range saved.hosts {
+					failedRootHosts[host] = true
+				}
+			}
+			continue
+		}
+		services = append(services, service)
+	}
+
+	// A service on a path takes its TLS settings from the root service on
+	// its host. Without that root it would fall back to plain HTTP, so skip
+	// it too rather than serve it without its HTTPS requirement.
+	services = slices.DeleteFunc(services, func(service *Service) bool {
+		if service.servesRootPath() || !failedRootHosts[service.options.Hosts[0]] {
+			return false
+		}
+		slog.Error("Skipped restoring service whose root service could not be restored", "path", r.statePath, "service", service.name, "host", service.options.Hosts[0])
+		return true
+	})
 
 	r.withWriteLock(func() error {
 		r.services = NewServiceMap()
@@ -685,4 +716,40 @@ func (r *Router) withWriteLock(fn func() error) error {
 	defer r.serviceLock.Unlock()
 
 	return fn()
+}
+
+type savedService struct {
+	name           string
+	hosts          []string
+	servesRootPath bool
+}
+
+// decodeSavedService reads just enough of a saved service to report it and
+// to tell which hosts it served, without setting it up.
+func decodeSavedService(data json.RawMessage) savedService {
+	var saved struct {
+		Name    string `json:"name"`
+		Options struct {
+			Hosts        []string `json:"hosts"`
+			PathPrefixes []string `json:"path_prefixes"`
+		} `json:"options"`
+		LegacyHosts        []string `json:"hosts"`
+		LegacyPathPrefixes []string `json:"path_prefixes"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return savedService{}
+	}
+
+	hosts, pathPrefixes := saved.Options.Hosts, saved.Options.PathPrefixes
+	if len(hosts) == 0 {
+		hosts = saved.LegacyHosts
+	}
+	if len(pathPrefixes) == 0 {
+		pathPrefixes = saved.LegacyPathPrefixes
+	}
+	return savedService{
+		name:           saved.Name,
+		hosts:          NormalizeHosts(hosts),
+		servesRootPath: slices.Contains(NormalizePathPrefixes(pathPrefixes), rootPath),
+	}
 }
