@@ -21,9 +21,20 @@ type pathBinding struct {
 
 type requestServiceMap map[string][]*pathBinding
 
+// hostEntry holds everything needed to route a request for a host, so that it
+// only has to be looked up once per request.
+type hostEntry struct {
+	rootService  *Service       // Serves the root path; nil if nothing does
+	tlsPolicy    TLSPolicy      // Policy of the root service
+	pathBindings []*pathBinding // All other paths, longest prefix first
+}
+
 type ServiceMap struct {
 	services           map[string]*Service
 	requestServiceMap  requestServiceMap
+	exactHosts         map[string]*hostEntry
+	wildcardHosts      map[string]*hostEntry // Keyed by parent domain, without the "*."
+	defaultHost        *hostEntry            // Used when no other host matches; never nil
 	defaultTLSHostname string
 }
 
@@ -31,6 +42,9 @@ func NewServiceMap() *ServiceMap {
 	return &ServiceMap{
 		services:          map[string]*Service{},
 		requestServiceMap: requestServiceMap{},
+		exactHosts:        map[string]*hostEntry{},
+		wildcardHosts:     map[string]*hostEntry{},
+		defaultHost:       newHostEntry(nil),
 	}
 }
 
@@ -80,21 +94,24 @@ func (m *ServiceMap) CheckAvailability(name string, options ServiceOptions) *Ser
 }
 
 func (m *ServiceMap) ServiceForHost(host string) *Service {
-	service, _ := m.serviceFor(host, rootPath)
-	return service
+	return m.entryForHost(host).rootService
 }
 
 func (m *ServiceMap) TLSPolicyForHost(host string) TLSPolicy {
-	service := m.ServiceForHost(host)
-	if service == nil {
-		return DefaultTLSPolicy
-	}
-
-	return cmp.Or(service.options.TLSPolicy, DefaultTLSPolicy)
+	return m.entryForHost(host).tlsPolicy
 }
 
 func (m *ServiceMap) ServiceForRequest(req *http.Request) (*Service, string) {
-	return m.serviceFor(requestHost(req), CleanRequestPath(req.URL.Path))
+	service, prefix, _ := m.RouteForRequest(req)
+	return service, prefix
+}
+
+// RouteForRequest returns the service that should handle the request, the path
+// prefix that it matched, and the TLS policy for the request's host.
+func (m *ServiceMap) RouteForRequest(req *http.Request) (*Service, string, TLSPolicy) {
+	entry := m.entryForHost(requestHost(req))
+	service, prefix := entry.serviceForPath(req.URL.Path)
+	return service, prefix, entry.tlsPolicy
 }
 
 func requestHost(req *http.Request) string {
@@ -111,7 +128,7 @@ func requestHost(req *http.Request) string {
 }
 
 func CleanRequestPath(requestPath string) string {
-	if !strings.HasPrefix(requestPath, "/") {
+	if !strings.HasPrefix(requestPath, "/") || isCleanPath(requestPath) {
 		return requestPath
 	}
 
@@ -124,36 +141,52 @@ func CleanRequestPath(requestPath string) string {
 
 // Private
 
-func (m *ServiceMap) serviceFor(host, path string) (*Service, string) {
-	bindings := m.bindingsForHost(host)
-	if bindings == nil {
-		return nil, ""
+func newHostEntry(bindings []*pathBinding) *hostEntry {
+	entry := &hostEntry{pathBindings: bindings, tlsPolicy: DefaultTLSPolicy}
+
+	root := slices.IndexFunc(bindings, func(b *pathBinding) bool { return b.pathPrefix == rootPath })
+	if root >= 0 {
+		// The root path is the shortest prefix, so nothing else comes after it.
+		entry.pathBindings = bindings[:root]
+		entry.rootService = bindings[root].service
+		entry.tlsPolicy = cmp.Or(entry.rootService.options.TLSPolicy, DefaultTLSPolicy)
 	}
 
-	for _, binding := range bindings {
-		if strings.HasPrefix(EnsureTrailingSlash(path), EnsureTrailingSlash(binding.pathPrefix)) {
-			return binding.service, binding.pathPrefix
+	return entry
+}
+
+func (e *hostEntry) serviceForPath(requestPath string) (*Service, string) {
+	// Cleaning a path can't change whether it matches the root, so it's only
+	// necessary when there are other prefixes to match.
+	if len(e.pathBindings) > 0 {
+		requestPath = CleanRequestPath(requestPath)
+
+		for _, binding := range e.pathBindings {
+			if matchPathPrefix(requestPath, binding.pathPrefix) {
+				return binding.service, binding.pathPrefix
+			}
 		}
+	}
+
+	if e.rootService != nil && matchPathPrefix(requestPath, rootPath) {
+		return e.rootService, rootPath
 	}
 
 	return nil, ""
 }
 
-func (m *ServiceMap) bindingsForHost(host string) []*pathBinding {
-	bindings, ok := m.requestServiceMap[host]
-	if ok {
-		return bindings
+func (m *ServiceMap) entryForHost(host string) *hostEntry {
+	if entry, ok := m.exactHosts[host]; ok {
+		return entry
 	}
 
-	sep := strings.Index(host, ".")
-	if sep > 0 {
-		bindings, ok = m.requestServiceMap["*"+host[sep:]]
-		if ok {
-			return bindings
+	if sep := strings.IndexByte(host, '.'); sep > 0 {
+		if entry, ok := m.wildcardHosts[host[sep+1:]]; ok {
+			return entry
 		}
 	}
 
-	return m.requestServiceMap[""]
+	return m.defaultHost
 }
 
 func (m *ServiceMap) updateRequestServiceMap() {
@@ -177,7 +210,22 @@ func (m *ServiceMap) updateRequestServiceMap() {
 	}
 
 	m.requestServiceMap = requestServiceMap
+	m.updateHostEntries()
 	m.syncTLSOptionsFromRootDomain()
+}
+
+func (m *ServiceMap) updateHostEntries() {
+	m.exactHosts = make(map[string]*hostEntry, len(m.requestServiceMap))
+	m.wildcardHosts = map[string]*hostEntry{}
+	m.defaultHost = newHostEntry(m.requestServiceMap[""])
+
+	for host, bindings := range m.requestServiceMap {
+		if parent, ok := strings.CutPrefix(host, "*."); ok {
+			m.wildcardHosts[parent] = newHostEntry(bindings)
+		} else if host != "" {
+			m.exactHosts[host] = newHostEntry(bindings)
+		}
+	}
 }
 
 func (m *ServiceMap) updateDefaultTLSHostname() {
@@ -228,9 +276,20 @@ func NormalizePathPrefixes(pathPrefixes []string) []string {
 	return result
 }
 
-func EnsureTrailingSlash(path string) string {
-	if !strings.HasSuffix(path, "/") {
-		return path + "/"
+// isCleanPath reports whether a path that starts with a slash is already clean.
+// It may return false for a clean path that has a segment starting with a dot.
+func isCleanPath(path string) bool {
+	for i := 1; i < len(path); i++ {
+		if path[i-1] == '/' && (path[i] == '/' || path[i] == '.') {
+			return false
+		}
 	}
-	return path
+	return true
+}
+
+// matchPathPrefix reports whether path is equal to, or nested below, a
+// normalized path prefix.
+func matchPathPrefix(path, prefix string) bool {
+	prefix = strings.TrimSuffix(prefix, "/")
+	return strings.HasPrefix(path, prefix) && (len(path) == len(prefix) || path[len(prefix)] == '/')
 }
