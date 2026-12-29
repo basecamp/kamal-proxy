@@ -58,6 +58,52 @@ func TestRouter_DeployServiceMultipleTargets(t *testing.T) {
 	assert.Contains(t, bodies, "second")
 }
 
+func TestRouter_RequestIDKeptOnlyWithForwardHeaders(t *testing.T) {
+	tests := map[string]struct {
+		forwardHeaders bool
+		expectIncoming bool
+	}{
+		"forwarding headers":     {true, true},
+		"not forwarding headers": {false, false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var upstreamID string
+
+			router := testRouter(t)
+			_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+				upstreamID = r.Header.Get("X-Request-ID")
+			})
+
+			targetOptions := defaultTargetOptions
+			targetOptions.ForwardHeaders = tc.forwardHeaders
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, defaultServiceOptions, targetOptions, defaultDeploymentOptions))
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			req.Header.Set("X-Request-ID", "incoming-id")
+			statusCode, _ := sendRequest(router, req)
+
+			require.Equal(t, http.StatusOK, statusCode)
+			require.NotEmpty(t, upstreamID)
+			require.Equal(t, upstreamID, req.Header.Get("X-Request-ID"))
+			require.Equal(t, tc.expectIncoming, upstreamID == "incoming-id")
+		})
+	}
+}
+
+func TestRouter_RequestIDReplacedWhenNoServiceMatches(t *testing.T) {
+	router := testRouter(t)
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("X-Request-ID", "incoming-id")
+	statusCode, _ := sendRequest(router, req)
+
+	require.Equal(t, http.StatusNotFound, statusCode)
+	require.NotEmpty(t, req.Header.Get("X-Request-ID"))
+	require.NotEqual(t, "incoming-id", req.Header.Get("X-Request-ID"))
+}
+
 func TestRouter_Removing(t *testing.T) {
 	router := testRouter(t)
 	_, target := testBackend(t, "first", http.StatusOK)
