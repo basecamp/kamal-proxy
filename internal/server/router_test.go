@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/gob"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,6 +89,32 @@ func TestRouter_RequestIDKeptOnlyWithForwardHeaders(t *testing.T) {
 			require.NotEmpty(t, upstreamID)
 			require.Equal(t, upstreamID, req.Header.Get("X-Request-ID"))
 			require.Equal(t, tc.expectIncoming, upstreamID == "incoming-id")
+		})
+	}
+}
+
+func TestRouter_RequestIDSentEvenWhenMarkedHopByHop(t *testing.T) {
+	for _, forwardHeaders := range []bool{true, false} {
+		t.Run(fmt.Sprintf("forwardHeaders=%v", forwardHeaders), func(t *testing.T) {
+			var upstreamID string
+
+			router := testRouter(t)
+			_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+				upstreamID = r.Header.Get("X-Request-ID")
+			})
+
+			targetOptions := defaultTargetOptions
+			targetOptions.ForwardHeaders = forwardHeaders
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, defaultServiceOptions, targetOptions, defaultDeploymentOptions))
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			req.Header.Set("X-Request-ID", "incoming-id")
+			req.Header.Set("Connection", "X-Request-ID")
+			statusCode, _ := sendRequest(router, req)
+
+			require.Equal(t, http.StatusOK, statusCode)
+			require.NotEmpty(t, upstreamID)
+			require.Equal(t, req.Header.Get("X-Request-ID"), upstreamID)
 		})
 	}
 }
