@@ -168,6 +168,10 @@ log the client's ID along with the new one, add
 If there are several proxies in front of your application, use this only on the
 first one, so that they all use the same ID.
 
+The option applies to the requests that the service receives. When the proxy
+refuses a request before it reaches a service, such as one for an unknown host,
+its log line still shows the ID that the client sent.
+
 
 ### Automatic TLS
 
