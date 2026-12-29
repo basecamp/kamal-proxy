@@ -1067,6 +1067,31 @@ func TestRouter_RestoreLastSavedState(t *testing.T) {
 	assert.Equal(t, "third", body)
 }
 
+func TestRouter_RestoreLastSavedState_ReplaceRequestID(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, target := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(r.Header.Get("X-Client-Request-ID")))
+	})
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.ReplaceRequestID = true
+
+	router := NewRouter(statePath)
+	require.NoError(t, router.DeployService("default", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("X-Request-ID", "client-id")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "client-id", w.Body.String())
+}
+
 func TestRouter_RestoreLastSavedState_TLSOnDemandURL(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 

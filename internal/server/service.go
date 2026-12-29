@@ -117,6 +117,7 @@ type ServiceOptions struct {
 	ReadTargetsAcceptWebsockets bool          `json:"read_targets_accept_websockets"`
 	ExcludeMetricsPaths         []string      `json:"exclude_metrics_paths"`
 	ClientIPHeader              string        `json:"client_ip_header"`
+	ReplaceRequestID            bool          `json:"replace_request_id"`
 	TrafficIdleTimeout          time.Duration `json:"traffic_idle_timeout"`
 }
 
@@ -690,6 +691,10 @@ func (s *Service) createMiddleware(options ServiceOptions, certManager CertManag
 
 	if options.ClientIPHeader != "" {
 		handler = WithClientIPMiddleware(options.ClientIPHeader, handler)
+	}
+
+	if options.ReplaceRequestID {
+		handler = WithReplaceRequestIDMiddleware(handler)
 	}
 
 	return handler, nil

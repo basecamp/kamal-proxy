@@ -148,6 +148,27 @@ stripped path prefixes should specify their excluded paths in the un-prefixed
 form.
 
 
+### Replacing request IDs
+
+Kamal Proxy adds an `X-Request-ID` header to requests that don't have one. When
+a client sends its own `X-Request-ID`, the proxy keeps it, so that a request has
+the same ID in every system that it passes through.
+
+When the proxy receives requests directly from the internet, that also means
+that anyone can choose the ID that your logs record. To always use an ID made by
+the proxy, use `--replace-request-id` when deploying:
+
+    kamal-proxy deploy service1 --target web-1:3000 --replace-request-id
+
+The ID that the client sent is passed on in `X-Client-Request-ID` instead, cut
+to 255 characters. Any `X-Client-Request-ID` sent by the client is removed. To
+log the client's ID along with the new one, add
+`--log-request-header X-Client-Request-ID`.
+
+If there are several proxies in front of your application, use this only on the
+first one, so that they all use the same ID.
+
+
 ### Automatic TLS
 
 Kamal Proxy can automatically obtain and renew TLS certificates for your

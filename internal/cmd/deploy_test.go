@@ -180,3 +180,13 @@ func TestDeployCommand_TLSPolicy(t *testing.T) {
 		require.ErrorIs(t, err, server.ErrServiceOptionsInvalid)
 	})
 }
+
+func TestDeployCommand_ReplaceRequestID(t *testing.T) {
+	cmd := newDeployCommand()
+	require.NoError(t, cmd.cmd.ParseFlags([]string{"--target", "web:3000"}))
+	assert.False(t, cmd.args.ServiceOptions.ReplaceRequestID)
+
+	cmd = newDeployCommand()
+	require.NoError(t, cmd.cmd.ParseFlags([]string{"--target", "web:3000", "--replace-request-id"}))
+	assert.True(t, cmd.args.ServiceOptions.ReplaceRequestID)
+}
