@@ -155,7 +155,11 @@ func (r *Router) RestoreLastSavedState() error {
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	service, prefix, tlsPolicy := r.serviceForRequest(req)
-	setRequestID(req, service != nil && service.targetOptions.ForwardHeaders)
+	forwardHeaders := service != nil && service.targetOptions.ForwardHeaders
+	setRequestID(req, forwardHeaders)
+	if !forwardHeaders && (service == nil || !service.options.UsesForwardedForAsClientIP()) {
+		req.Header.Del("X-Forwarded-For")
+	}
 
 	if service == nil {
 		SetErrorResponse(w, req, http.StatusNotFound, nil)

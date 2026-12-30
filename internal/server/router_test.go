@@ -7,6 +7,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,6 +116,126 @@ func TestRouter_RequestIDSentEvenWhenMarkedHopByHop(t *testing.T) {
 			require.Equal(t, http.StatusOK, statusCode)
 			require.NotEmpty(t, upstreamID)
 			require.Equal(t, req.Header.Get("X-Request-ID"), upstreamID)
+		})
+	}
+}
+
+func TestRouter_XForwardedForKeptOnlyWithForwardHeaders(t *testing.T) {
+	const connectionIP = "192.0.2.1"
+
+	tests := map[string]struct {
+		forwardHeaders bool
+		expectedLogged string
+		expectedSent   string
+	}{
+		"forwarding headers":     {true, "6.6.6.6", "6.6.6.6, " + connectionIP},
+		"not forwarding headers": {false, connectionIP, connectionIP},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var upstreamXFF string
+
+			router := testRouter(t)
+			_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+				upstreamXFF = r.Header.Get("X-Forwarded-For")
+			})
+
+			targetOptions := defaultTargetOptions
+			targetOptions.ForwardHeaders = tc.forwardHeaders
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, defaultServiceOptions, targetOptions, defaultDeploymentOptions))
+
+			out := &strings.Builder{}
+			handler := WithLoggingMiddleware(slog.New(slog.NewJSONHandler(out, nil)), 80, 443, router)
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			req.Header.Set("X-Forwarded-For", "6.6.6.6")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			var logline struct {
+				RemoteAddr string `json:"remote_addr"`
+			}
+			require.NoError(t, json.NewDecoder(strings.NewReader(out.String())).Decode(&logline))
+
+			require.Equal(t, http.StatusOK, w.Result().StatusCode)
+			require.Equal(t, tc.expectedLogged, logline.RemoteAddr)
+			require.Equal(t, tc.expectedSent, upstreamXFF)
+		})
+	}
+}
+
+func TestRouter_XForwardedForCanBeTheClientIPHeader(t *testing.T) {
+	var upstreamXFF string
+
+	router := testRouter(t)
+	_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != defaultHealthCheckConfig.Path {
+			upstreamXFF = r.Header.Get("X-Forwarded-For")
+		}
+	})
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.ClientIPHeader = "x-forwarded-for"
+	require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	statusCode, _ := sendRequest(router, req)
+
+	require.Equal(t, http.StatusOK, statusCode)
+	require.Equal(t, "203.0.113.9, 192.0.2.1", upstreamXFF)
+	require.Equal(t, "203.0.113.9", req.Header.Get("X-Forwarded-For"))
+}
+
+func TestRouter_XForwardedForNotSentWhenForwardingIsDisabledWhilePaused(t *testing.T) {
+	tests := map[string]struct {
+		clientIP string
+		expected string
+	}{
+		"client IP header present": {"203.0.113.9", "203.0.113.9, 192.0.2.1"},
+		"client IP header missing": {"", "192.0.2.1"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var upstreamXFF string
+
+			router := testRouter(t)
+			_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != defaultHealthCheckConfig.Path {
+					upstreamXFF = r.Header.Get("X-Forwarded-For")
+				}
+			})
+
+			serviceOptions := defaultServiceOptions
+			serviceOptions.ClientIPHeader = "True-Client-IP"
+			targetOptions := defaultTargetOptions
+			targetOptions.ForwardHeaders = true
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, serviceOptions, targetOptions, defaultDeploymentOptions))
+			require.NoError(t, router.PauseService("service1", time.Second, 5*time.Second))
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			req.Header.Set("X-Forwarded-For", "6.6.6.6")
+			if tc.clientIP != "" {
+				req.Header.Set("True-Client-IP", tc.clientIP)
+			}
+
+			statusCode := make(chan int, 1)
+			go func() {
+				status, _ := sendRequest(router, req)
+				statusCode <- status
+			}()
+
+			// Allow the request to reach the paused service
+			time.Sleep(50 * time.Millisecond)
+
+			targetOptions.ForwardHeaders = false
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, serviceOptions, targetOptions, defaultDeploymentOptions))
+			require.NoError(t, router.ResumeService("service1"))
+
+			require.Equal(t, http.StatusOK, <-statusCode)
+			require.Equal(t, tc.expected, upstreamXFF)
 		})
 	}
 }

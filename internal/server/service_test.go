@@ -69,6 +69,64 @@ func TestService_ClientIPHeaderRewritesXForwardedFor(t *testing.T) {
 	require.Equal(t, "6.6.6.6, "+clientIP, xForwardedFor)
 }
 
+func TestService_ClientIPHeaderIsSentWithoutForwardingHeaders(t *testing.T) {
+	const connectionIP = "192.0.2.1"
+
+	tests := map[string]struct {
+		clientIPs []string
+		expected  string
+	}{
+		"IPv4":            {[]string{"203.0.113.9"}, "203.0.113.9, " + connectionIP},
+		"IPv6":            {[]string{"2001:db8::9"}, "2001:db8::9, " + connectionIP},
+		"missing":         {nil, connectionIP},
+		"empty":           {[]string{""}, connectionIP},
+		"several headers": {[]string{"203.0.113.9", "203.0.113.10"}, "203.0.113.9, " + connectionIP},
+		"several values":  {[]string{"203.0.113.9, 203.0.113.10"}, "203.0.113.9, 203.0.113.10, " + connectionIP},
+		"not an IP":       {[]string{"unknown"}, "unknown, " + connectionIP},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var received http.Header
+			_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != defaultHealthCheckConfig.Path {
+					received = r.Header.Clone()
+				}
+			})
+
+			serviceOptions := defaultServiceOptions
+			serviceOptions.ClientIPHeader = "True-Client-IP"
+
+			targetOptions := defaultTargetOptions
+			targetOptions.ForwardHeaders = false
+
+			router := testRouter(t)
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, serviceOptions, targetOptions, defaultDeploymentOptions))
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			for _, clientIP := range tc.clientIPs {
+				req.Header.Add("True-Client-IP", clientIP)
+			}
+			req.Header.Set("Connection", "X-Forwarded-For, True-Client-IP")
+
+			// These values are untrusted, and should be replaced
+			req.Header.Set("X-Forwarded-For", "6.6.6.6")
+			req.Header.Set("X-Forwarded-Proto", "https")
+			req.Header.Set("X-Forwarded-Host", "untrusted.example.com")
+			req.Header.Set("X-Request-ID", "untrusted-id")
+
+			statusCode, _ := sendRequest(router, req)
+
+			require.Equal(t, http.StatusOK, statusCode)
+			require.Equal(t, []string{tc.expected}, received["X-Forwarded-For"])
+			require.Equal(t, []string{"http"}, received["X-Forwarded-Proto"])
+			require.Equal(t, []string{"example.com"}, received["X-Forwarded-Host"])
+			require.NotEmpty(t, received.Get("X-Request-ID"))
+			require.NotEqual(t, "untrusted-id", received.Get("X-Request-ID"))
+		})
+	}
+}
+
 func TestService_RedirectToHTTPSWhenTLSRequired(t *testing.T) {
 	service := testCreateService(t, ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSRedirect: true}, defaultTargetOptions)
 
