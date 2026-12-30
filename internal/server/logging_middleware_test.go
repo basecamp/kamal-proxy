@@ -102,43 +102,26 @@ func TestMiddleware_LoggingMiddleware(t *testing.T) {
 }
 
 func TestMiddleware_LoggingMiddlewareLogsClientIPHeaderAsRemoteAddr(t *testing.T) {
-	tests := map[string]struct {
-		forwardHeaders bool
-		clientIP       string
-		expected       string
-	}{
-		"header present, forwarding headers":     {true, "203.0.113.7", "203.0.113.7"},
-		"header present, not forwarding headers": {false, "203.0.113.7", "203.0.113.7"},
-		"header missing, forwarding headers":     {true, "", "10.10.10.10"},
-		"header missing, not forwarding headers": {false, "", "192.0.2.1"},
-	}
+	out := &strings.Builder{}
+	logger := slog.New(slog.NewJSONHandler(out, nil))
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			out := &strings.Builder{}
-			logger := slog.New(slog.NewJSONHandler(out, nil))
-			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	middleware := WithLoggingMiddleware(logger, 80, 443, WithClientIPMiddleware("True-Client-IP", handler))
 
-			middleware := WithLoggingMiddleware(logger, 80, 443, WithClientIPMiddleware("True-Client-IP", tc.forwardHeaders, handler))
+	req := httptest.NewRequest("GET", "http://app.example.com/", nil)
+	req.Header.Set("X-Forwarded-For", "10.10.10.10")
+	req.Header.Set("True-Client-IP", "203.0.113.7")
 
-			req := httptest.NewRequest("GET", "http://app.example.com/", nil)
-			req.Header.Set("X-Forwarded-For", "10.10.10.10")
-			if tc.clientIP != "" {
-				req.Header.Set("True-Client-IP", tc.clientIP)
-			}
+	middleware.ServeHTTP(httptest.NewRecorder(), req)
 
-			middleware.ServeHTTP(httptest.NewRecorder(), req)
+	logline := struct {
+		RemoteAddr string `json:"remote_addr"`
+	}{}
 
-			logline := struct {
-				RemoteAddr string `json:"remote_addr"`
-			}{}
+	err := json.NewDecoder(strings.NewReader(out.String())).Decode(&logline)
+	require.NoError(t, err)
 
-			err := json.NewDecoder(strings.NewReader(out.String())).Decode(&logline)
-			require.NoError(t, err)
-
-			assert.Equal(t, tc.expected, logline.RemoteAddr)
-		})
-	}
+	assert.Equal(t, "203.0.113.7", logline.RemoteAddr)
 }
 
 func TestMiddleware_LoggingMiddlewareRecordsFirstFinalStatus(t *testing.T) {

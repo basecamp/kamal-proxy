@@ -7,6 +7,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,6 +116,51 @@ func TestRouter_RequestIDSentEvenWhenMarkedHopByHop(t *testing.T) {
 			require.Equal(t, http.StatusOK, statusCode)
 			require.NotEmpty(t, upstreamID)
 			require.Equal(t, req.Header.Get("X-Request-ID"), upstreamID)
+		})
+	}
+}
+
+func TestRouter_XForwardedForKeptOnlyWithForwardHeaders(t *testing.T) {
+	const connectionIP = "192.0.2.1"
+
+	tests := map[string]struct {
+		forwardHeaders bool
+		expectedLogged string
+		expectedSent   string
+	}{
+		"forwarding headers":     {true, "6.6.6.6", "6.6.6.6, " + connectionIP},
+		"not forwarding headers": {false, connectionIP, connectionIP},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var upstreamXFF string
+
+			router := testRouter(t)
+			_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+				upstreamXFF = r.Header.Get("X-Forwarded-For")
+			})
+
+			targetOptions := defaultTargetOptions
+			targetOptions.ForwardHeaders = tc.forwardHeaders
+			require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, defaultServiceOptions, targetOptions, defaultDeploymentOptions))
+
+			out := &strings.Builder{}
+			handler := WithLoggingMiddleware(slog.New(slog.NewJSONHandler(out, nil)), 80, 443, router)
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			req.Header.Set("X-Forwarded-For", "6.6.6.6")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			var logline struct {
+				RemoteAddr string `json:"remote_addr"`
+			}
+			require.NoError(t, json.NewDecoder(strings.NewReader(out.String())).Decode(&logline))
+
+			require.Equal(t, http.StatusOK, w.Result().StatusCode)
+			require.Equal(t, tc.expectedLogged, logline.RemoteAddr)
+			require.Equal(t, tc.expectedSent, upstreamXFF)
 		})
 	}
 }
