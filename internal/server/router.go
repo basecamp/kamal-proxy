@@ -157,7 +157,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	service, prefix, tlsPolicy := r.serviceForRequest(req)
 	forwardHeaders := service != nil && service.targetOptions.ForwardHeaders
 	setRequestID(req, forwardHeaders)
-	if !forwardHeaders {
+	if !forwardHeaders && (service == nil || !service.options.UsesForwardedForAsClientIP()) {
 		req.Header.Del("X-Forwarded-For")
 	}
 

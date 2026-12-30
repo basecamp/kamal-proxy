@@ -344,7 +344,11 @@ func (t *Target) rewrite(req *httputil.ProxyRequest) {
 func (t *Target) forwardHeaders(req *httputil.ProxyRequest) {
 	req.Out.Header.Set(requestIDHeader, req.In.Header.Get(requestIDHeader))
 
-	req.Out.Header["X-Forwarded-For"] = req.In.Header["X-Forwarded-For"]
+	// The target's options can differ from those that the router used, if the
+	// service was redeployed while the request was held.
+	if t.options.ForwardHeaders || hasClientIPFromHeader(req.In) {
+		req.Out.Header["X-Forwarded-For"] = req.In.Header["X-Forwarded-For"]
+	}
 
 	req.SetXForwarded()
 

@@ -124,6 +124,12 @@ func (so *ServiceOptions) ShouldExcludeMetrics(r *http.Request) bool {
 	return slices.Contains(so.ExcludeMetricsPaths, RoutedTargetPath(r))
 }
 
+// UsesForwardedForAsClientIP reports whether X-Forwarded-For is itself the
+// client IP header, in which case its incoming value is trusted.
+func (so *ServiceOptions) UsesForwardedForAsClientIP() bool {
+	return http.CanonicalHeaderKey(so.ClientIPHeader) == "X-Forwarded-For"
+}
+
 func (so *ServiceOptions) Normalize() {
 	so.Hosts = NormalizeHosts(so.Hosts)
 	so.PathPrefixes = NormalizePathPrefixes(so.PathPrefixes)

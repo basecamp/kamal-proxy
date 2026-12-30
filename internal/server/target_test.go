@@ -202,6 +202,7 @@ func TestTarget_XForwardedHeadersPopulatedByDefault(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 
 	// These values should be untrusted and cleared
+	req.Header.Set("X-Forwarded-For", "10.10.10.10")
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "untrusted.example.com")
 
